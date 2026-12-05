@@ -66,6 +66,33 @@ def test_config_get_all(db_session: Session):
     testbase.assert_equal(all_config["data_retention_days"], 60)
     testbase.assert_equal(all_config["listen_port"], 8080) # default
 
+@testbase.attach.parameter(configstore_db_session, identifier='db_session')
+def test_config_set_rejects_bool_for_int_key(db_session: Session):
+    # MYT-826: bool is an int subclass, but True is not a port.
+    store = ServerConfigStore(db_session)
+    testbase.assert_false(store.set("listen_port", True))
+    testbase.assert_equal(store.get_all()["listen_port"], 8080)
+
+@testbase.attach.parameter(configstore_db_session, identifier='db_session')
+def test_config_get_all_tolerates_retired_key_rows(db_session: Session):
+    # MYT-826: a stored row whose key is no longer in the schema must not break get_all().
+    db_session.add(ServerConfiguration(key="retired_key", value="1"))
+    db_session.commit()
+
+    store = ServerConfigStore(db_session)
+    values = store.get_all()
+
+    testbase.assert_equal(values["listen_port"], 8080)
+    testbase.assert_true("retired_key" not in values)
+
+@testbase.attach.parameter(configstore_db_session, identifier='db_session')
+def test_config_listeners_default_to_loopback(db_session: Session):
+    # MYT-255 / D2: secure default, remote access is an explicit opt-in.
+    store = ServerConfigStore(db_session)
+    testbase.assert_equal(store.get("listen_address"), "127.0.0.1")
+    testbase.assert_equal(store.get("allow_insecure_remote_listen"), False)
+
+
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()

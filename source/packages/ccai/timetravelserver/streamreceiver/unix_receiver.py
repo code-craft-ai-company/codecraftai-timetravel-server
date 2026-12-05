@@ -1,11 +1,12 @@
 import socket
 import os
 from typing import Callable, Any
-from .base_receiver import BaseStreamReceiver
+from .base_receiver import BaseStreamReceiver, StreamHandshake
 
 class UnixSocketStreamReceiver(BaseStreamReceiver):
-    def __init__(self, socket_path: str, max_connections: int, auth_callback: Callable[[str], bool], session_factory: Callable[[socket.socket, str], Any]):
-        super().__init__(max_connections, auth_callback, session_factory)
+    def __init__(self, socket_path: str, max_connections: int, auth_callback: Callable[[str], bool],
+                 session_factory: Callable[[socket.socket, StreamHandshake], Any], **kwargs):
+        super().__init__(max_connections, auth_callback, session_factory, **kwargs)
         self.socket_path = socket_path
 
     def _create_and_bind_socket(self) -> socket.socket:

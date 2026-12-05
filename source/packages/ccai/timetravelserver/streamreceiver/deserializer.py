@@ -1,158 +1,227 @@
-import io
-import os
+import json
 import struct
-import pickle
 import logging
-from typing import BinaryIO, Iterator, Any, Dict, FrozenSet, Tuple
-from ccai.timetravelserver.tracedata.events import TraceEvent, EventType
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional
+
+from ccai.timetravelserver.tracedata.events import (
+    TraceEvent,
+    EventType,
+    CallEvent,
+    ReturnEvent,
+    LineEvent,
+    VariableSnapshotEvent,
+    ExceptionEvent,
+    PortalEnterEvent,
+    PortalExitEvent,
+    GatewayStartEvent,
+    GatewayStopEvent,
+)
 
 logger = logging.getLogger(__name__)
 
 
-# Trace payloads are plain data dictionaries (function names, line numbers, and
-# argument/return/local *values* that the pod has already reduced to primitive
-# representations before transmission).  The payload arrives over a network
-# socket, so it is UNTRUSTED input -- a bare ``pickle.loads`` here is a
-# remote-code-execution vector, because a malicious peer can embed a
-# ``__reduce__`` gadget that imports ``os``/``subprocess`` and runs arbitrary
-# code while the stream is being decoded.  We therefore restrict unpickling to a
-# fixed allow-list of safe builtin container and scalar types.  Anything outside
-# this set raises ``UnpicklingError``, which the deserialize loop already
-# catches and turns into a skipped event, so the worst a hostile payload can do
-# is be dropped -- never executed.  (Primitive payloads are reconstructed by
-# dedicated pickle opcodes that never reach ``find_class``, so legitimate trace
-# data is unaffected.)
-_SAFE_PICKLE_GLOBALS: FrozenSet[Tuple[str, str]] = frozenset({
-    ("builtins", "dict"),
-    ("builtins", "list"),
-    ("builtins", "tuple"),
-    ("builtins", "set"),
-    ("builtins", "frozenset"),
-    ("builtins", "str"),
-    ("builtins", "bytes"),
-    ("builtins", "bytearray"),
-    ("builtins", "int"),
-    ("builtins", "float"),
-    ("builtins", "complex"),
-    ("builtins", "bool"),
-    ("builtins", "NoneType"),
-})
+# The pod's F1.3 envelope (codecraftai-timetravel-pod traceserializer.ENVELOPE_FORMAT):
+#   B  event_type       (1 byte)
+#   Q  timestamp_ns     (8 bytes, nanoseconds since the gateway started)
+#   Q  thread_id        (8 bytes)
+#   I  filename_length  (4 bytes)
+#   I  lineno           (4 bytes)
+#   I  payload_length   (4 bytes)
+# followed by the UTF-8 filename and the payload: one UTF-8 JSON object (decision D18/D28:
+# data only, no pickle).  Captured values in the payload are trace values: JSON data, or
+# ``{"$type", "$repr"}`` records for values JSON can not hold.
+ENVELOPE_FORMAT = "!BQQIII"
+ENVELOPE_SIZE = struct.calcsize(ENVELOPE_FORMAT)  # 29 bytes
+
+PAYLOAD_ENCODING = "utf-8"
+
+# Bounds on the variable parts of one record; a longer length means the stream is corrupt.
+MAX_FILENAME_LENGTH = 64 * 1024
+MAX_PAYLOAD_LENGTH = 64 * 1024 * 1024
+
+# The pod's integer event type tags (pod traceevents.EventType).
+POD_EVENT_TYPES = {
+    1: EventType.CALL,
+    2: EventType.RETURN,
+    3: EventType.LINE,
+    4: EventType.VARIABLE_SNAPSHOT,
+    5: EventType.PORTAL_ENTER,
+    6: EventType.PORTAL_EXIT,
+    7: EventType.GATEWAY_START,
+    8: EventType.GATEWAY_STOP,
+    9: EventType.EXCEPTION,
+}
+
+TRACE_VALUE_TYPE_KEY = "$type"
+TRACE_VALUE_REPR_KEY = "$repr"
 
 
-class _RestrictedUnpickler(pickle.Unpickler):
+def trace_value_repr(value: Any) -> str:
     """
-        A :class:`pickle.Unpickler` that only permits a fixed allow-list of safe
-        builtin container and scalar types.
-
-        Used to deserialize trace payloads received over the network without
-        exposing the server to pickle's arbitrary-object-construction (and
-        therefore arbitrary-code-execution) behaviour.
+        The display text of a pod trace value: the ``$repr`` of a repr record, else the Python
+        repr of the JSON value.
     """
-
-    def find_class(self, module: str, name: str) -> Any:
-        """
-            Override the global-resolution hook to reject any class that is not
-            on the safe allow-list.
-
-            :param module: The module the pickle stream is requesting an import from.
-            :param name: The qualified name being requested from ``module``.
-
-            :returns: The resolved class, when it is on the allow-list.
-            :raises: pickle.UnpicklingError
-        """
-        requested = (module, name)
-        if requested not in _SAFE_PICKLE_GLOBALS:
-            err_msg_lines = ["Refusing to unpickle a disallowed global from an untrusted trace payload."]
-            err_msg_lines.append("MODULE: {}".format(module))
-            err_msg_lines.append("NAME: {}".format(name))
-
-            err_msg = os.linesep.join(err_msg_lines)
-            raise pickle.UnpicklingError(err_msg)
-
-        rtnval = super().find_class(module, name)
-        return rtnval
+    if isinstance(value, dict) and set(value.keys()) == {TRACE_VALUE_TYPE_KEY, TRACE_VALUE_REPR_KEY}:
+        rtnval = str(value[TRACE_VALUE_REPR_KEY])
+    else:
+        rtnval = repr(value)
+    return rtnval
 
 
-def _safe_pickle_loads(payload_data: bytes) -> Any:
+def trace_value_type(value: Any) -> str:
     """
-        Deserialize a trace payload using a restricted unpickler that only
-        permits safe builtin container and scalar types.
-
-        :param payload_data: The raw pickle bytes read from the stream.
-
-        :returns: The deserialized payload object.
-        :raises: pickle.UnpicklingError
+        The type name of a pod trace value: the ``$type`` of a repr record, else the JSON value's
+        Python type name.
     """
-    buffer = io.BytesIO(payload_data)
-    unpickler = _RestrictedUnpickler(buffer)
-    rtnval = unpickler.load()
+    if isinstance(value, dict) and set(value.keys()) == {TRACE_VALUE_TYPE_KEY, TRACE_VALUE_REPR_KEY}:
+        rtnval = str(value[TRACE_VALUE_TYPE_KEY])
+    else:
+        rtnval = type(value).__name__
     return rtnval
 
 
 class HybridFormatDeserializer:
-    # Envelope format:
-    # [1 byte event_type length][event_type bytes][8 bytes timestamp (double)][4 bytes payload_length][payload_length bytes payload]
-    # We will use string length + string for event type since EventType is string enum
-    # We'll use a slightly different envelope: [1 byte type len][type str][8 byte double ts][4 byte payload len][payload]
+    """
+        Reads the pod's F1.3 trace records (``!BQQIII`` envelope, filename, JSON payload) and
+        yields server :class:`TraceEvent` objects.
+
+        Payloads are parsed with ``json.loads`` only.  A record whose payload is not JSON (for
+        example a pickle written by an older pod) or does not match its event type is logged and
+        skipped; the envelope's lengths locate the next record.  A truncated record or an
+        implausible length ends the stream.
+    """
 
     def deserialize_stream(self, stream: BinaryIO, process_id: str, session_id: str, portal_name: str) -> Iterator[TraceEvent]:
         """
         Reads from a binary stream, parses envelopes, and yields TraceEvent objects.
-        Handles corruption by skipping to the next valid envelope if possible (though
-        without a magic number, recovery is limited).
         """
         while True:
-            # Read type length
-            type_len_data = stream.read(1)
-            if not type_len_data:
+            header = stream.read(ENVELOPE_SIZE)
+            if len(header) < ENVELOPE_SIZE:
+                if header:
+                    logger.warning("Trailing partial envelope of %d bytes ignored.", len(header))
                 break
 
-            type_len = type_len_data[0]
+            event_tag, timestamp_ns, _thread_id, filename_length, lineno, payload_length = struct.unpack(
+                ENVELOPE_FORMAT, header
+            )
 
-            # Read type string
-            type_str_data = stream.read(type_len)
-            if len(type_str_data) < type_len:
+            if filename_length > MAX_FILENAME_LENGTH or payload_length > MAX_PAYLOAD_LENGTH:
+                logger.error(
+                    "Implausible record lengths (filename %d, payload %d); the stream is corrupt.",
+                    filename_length, payload_length
+                )
                 break
 
-            try:
-                event_type_str = type_str_data.decode('utf-8')
-                event_type = EventType(event_type_str)
-            except ValueError:
-                logger.error(f"Invalid event type: {type_str_data}")
-                break
-
-            # Read timestamp (double) and payload len (unsigned int)
-            header_data = stream.read(12)
-            if len(header_data) < 12:
-                break
-
-            timestamp, payload_length = struct.unpack("!d I", header_data)
-
-            # Read payload
+            filename_data = stream.read(filename_length)
             payload_data = stream.read(payload_length)
-            if len(payload_data) < payload_length:
-                logger.warning(f"Incomplete payload read. Expected {payload_length}, got {len(payload_data)}. Stream ended early.")
+            if len(filename_data) < filename_length or len(payload_data) < payload_length:
+                logger.warning("Incomplete record at the end of the stream; stream ended early.")
                 break
 
-            try:
-                payload = _safe_pickle_loads(payload_data)
-            except Exception as e:
-                logger.error(f"Failed to deserialize payload: {e}. Skipping event.")
+            event_type = POD_EVENT_TYPES.get(event_tag)
+            if event_type is None:
+                logger.error(f"Invalid event type: {event_tag}. Skipping event.")
                 continue
 
+            filename = filename_data.decode("utf-8", errors="replace")
+
+            payload: Dict[str, Any] = {}
+            if payload_length > 0:
+                try:
+                    payload = json.loads(payload_data.decode(PAYLOAD_ENCODING))
+                except ValueError as e:
+                    logger.error(f"Failed to deserialize payload: {e}. Skipping event.")
+                    continue
+                if not isinstance(payload, dict):
+                    logger.error("Payload is not a JSON object. Skipping event.")
+                    continue
+
+            timestamp = timestamp_ns / 1_000_000_000
+
             try:
-                event = self._materialize_event(event_type, timestamp, process_id, session_id, portal_name, payload)
-                yield event
-            except Exception as e:
+                events = self._materialize_events(event_type, timestamp, filename, lineno, payload,
+                                                  process_id, session_id, portal_name)
+            except (KeyError, TypeError, ValueError) as e:
                 logger.error(f"Failed to materialize event: {e}. Payload was: {payload}")
                 continue
 
-    def _materialize_event(self, event_type: EventType, timestamp: float, process_id: str, session_id: str, portal_name: str, payload: Dict[str, Any]) -> TraceEvent:
-        data = dict(payload)
-        data["event_type"] = event_type.value
-        data["timestamp"] = timestamp
-        data["process_id"] = process_id
-        data["session_id"] = session_id
-        data["portal_name"] = portal_name
+            for event in events:
+                yield event
 
-        return TraceEvent.from_dict(data)
+    def _materialize_events(self, event_type: EventType, timestamp: float, filename: str, lineno: int,
+                            payload: Dict[str, Any], process_id: str, session_id: str,
+                            portal_name: str) -> List[TraceEvent]:
+        """
+            Map one pod record to server events.  A pod VARIABLE_SNAPSHOT record (all locals of
+            a line) becomes one server VariableSnapshotEvent per variable.
+        """
+        common = {
+            "event_type": event_type,
+            "timestamp": timestamp,
+            "process_id": process_id,
+            "session_id": session_id,
+            "portal_name": portal_name,
+        }
+
+        rtnval: List[TraceEvent] = []
+
+        if event_type == EventType.CALL:
+            kwargs = payload.get("kwargs")
+            rtnval.append(CallEvent(
+                **common,
+                file_name=filename,
+                function_name=payload["function_name"],
+                line_number=lineno,
+                arguments={"args": list(payload.get("args") or []), "kwargs": dict(kwargs) if kwargs else {}}
+            ))
+        elif event_type == EventType.RETURN:
+            rtnval.append(ReturnEvent(
+                **common,
+                file_name=filename,
+                function_name=payload["function_name"],
+                line_number=lineno,
+                return_value=payload.get("return_value")
+            ))
+        elif event_type == EventType.LINE:
+            rtnval.append(LineEvent(
+                **common,
+                file_name=filename,
+                function_name=payload.get("function_name", ""),
+                line_number=lineno
+            ))
+        elif event_type == EventType.VARIABLE_SNAPSHOT:
+            local_variables = payload["local_variables"]
+            if not isinstance(local_variables, dict):
+                raise ValueError("'local_variables' is not an object")
+            for name, value in local_variables.items():
+                rtnval.append(VariableSnapshotEvent(
+                    **common,
+                    variable_name=name,
+                    value_repr=trace_value_repr(value),
+                    value_type=trace_value_type(value),
+                    file_name=filename,
+                    function_name=payload.get("function_name", ""),
+                    line_number=lineno
+                ))
+        elif event_type == EventType.EXCEPTION:
+            rtnval.append(ExceptionEvent(
+                **common,
+                file_name=filename,
+                function_name=payload["function_name"],
+                line_number=lineno,
+                exception_type=payload["exception_type"],
+                exception_value=payload["exception_value"],
+                traceback_str=payload["traceback_str"]
+            ))
+        elif event_type in (EventType.PORTAL_ENTER, EventType.PORTAL_EXIT):
+            # The portal marker names the portal it opens or closes.
+            common["portal_name"] = payload.get("portal_name", portal_name)
+            event_cls = PortalEnterEvent if event_type == EventType.PORTAL_ENTER else PortalExitEvent
+            rtnval.append(event_cls(**common))
+        elif event_type == EventType.GATEWAY_START:
+            rtnval.append(GatewayStartEvent(**common))
+        elif event_type == EventType.GATEWAY_STOP:
+            rtnval.append(GatewayStopEvent(**common))
+
+        return rtnval

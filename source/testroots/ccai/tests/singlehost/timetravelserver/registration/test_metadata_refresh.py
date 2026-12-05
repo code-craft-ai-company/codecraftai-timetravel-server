@@ -32,7 +32,8 @@ class ScriptedCommandDispatcher(CommandDispatcher):
         self.dispatch_calls: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
         return
 
-    def dispatch(self, address: str, command: str, payload: Optional[Dict[str, Any]] = None) -> Any:
+    def dispatch(self, address: str, command: str, payload: Optional[Dict[str, Any]] = None,
+                 *, token: Optional[str] = None) -> Any:
         self.dispatch_calls.append((address, command, payload))
         if self.responder is None:
             raise ValueError(f"No responder configured for command: {command}")
@@ -65,12 +66,15 @@ def test_successful_refresh_updates_portal_snapshots(db: MemoryDatabase):
     db_session = db.session
     process = create_test_process(db_session)
 
-    # Mock successful remote calls
+    # Mock successful remote calls, answered with the 'data' of the pod's replies
+    configuration = {"trace_calls": True, "trace_lines": False, "trace_variables": False,
+                     "record_inner_portals": False}
+
     def mock_dispatch(address, command, payload=None):
         if command == "list_portals":
-            return [{"name": "web_portal", "is_active": True}, {"name": "admin_portal", "is_active": False}]
-        elif command == "get_trace_config":
-            return {"level": "info"}
+            return {"portals": [{"name": "web_portal", "active": True}, {"name": "admin_portal", "active": False}]}
+        elif command == "get_configuration":
+            return {"configuration": configuration}
         raise ValueError(f"Unknown command: {command}")
 
     command_dispatcher = ScriptedCommandDispatcher(responder=mock_dispatch)
@@ -81,15 +85,14 @@ def test_successful_refresh_updates_portal_snapshots(db: MemoryDatabase):
     assert result.success is True
     assert result.updated_data is not None
     assert len(result.updated_data["portals"]) == 2
-    assert result.updated_data["trace_config"] == {"level": "info"}
+    assert result.updated_data["trace_config"] == configuration
 
     # Check snapshots were created
     snapshots = db_session.query(PortalSnapshot).filter_by(process_id=process.id).all()
     assert len(snapshots) == 2
 
-    names = {s.portal_name for s in snapshots}
-    assert "web_portal" in names
-    assert "admin_portal" in names
+    states = {s.portal_name: s.is_active for s in snapshots}
+    assert states == {"web_portal": True, "admin_portal": False}
 
 
 @testbase.attach.parameter(create_memory_database, identifier='db')

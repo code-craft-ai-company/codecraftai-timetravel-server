@@ -112,6 +112,27 @@ def test_credential_deletion(db_session: Session):
     testbase.assert_true(store.delete(str(cred.id)))
     testbase.assert_true(store.get(str(cred.id)) is None)
 
+@testbase.attach.parameter(credstore_db_session, identifier='db_session')
+def test_rotate_of_revoked_credential_does_not_issue_live_token(db_session: Session):
+    # MYT-254: rotation must not turn a revoked credential back into a working token.
+    store = CredentialStore(db_session)
+    cred, token = store.create("pod-a")
+    testbase.assert_true(store.revoke(str(cred.id)))
+
+    testbase.assert_true(store.rotate(str(cred.id)) is None)
+    testbase.assert_equal(len(store.list_credentials()), 1)
+
+@testbase.attach.parameter(credstore_db_session, identifier='db_session')
+def test_rotate_of_expired_credential_does_not_issue_live_token(db_session: Session):
+    # MYT-254: an expired credential can not be rotated into a fresh one.
+    store = CredentialStore(db_session)
+    cred, token = store.create("pod-b", expires_in_days=-1)
+    testbase.assert_true(store.validate(token) is None)
+
+    testbase.assert_true(store.rotate(str(cred.id)) is None)
+    testbase.assert_equal(len(store.list_credentials()), 1)
+
+
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()

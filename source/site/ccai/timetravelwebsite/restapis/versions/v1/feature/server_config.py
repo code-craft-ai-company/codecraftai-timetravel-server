@@ -1,65 +1,90 @@
-from typing import Dict, Any
-from ccai.webworks.endpoints.restblueprint import RestBlueprint
-from ccai.webworks.endpoints.accesspolicy import AccessPolicy
+"""
+    .. module:: ccai.timetravelwebsite.restapis.versions.v1.feature.server_config
+    :platform: Darwin, Linux, Unix, Windows
+    :synopsis: Server configuration API (server spec S5.7), backed by ServerConfigStore.  Admin
+               role required.
+"""
 
-class RequireAdmin(AccessPolicy):
-    def check_access(self, request: Any) -> bool:
-        auth_header = getattr(request, 'headers', {}).get('Authorization')
-        if not auth_header:
-            raise ValueError("Unauthorized")
-        if auth_header == "Bearer user-token":
-            raise ValueError("Forbidden: Admin role required")
-        elif auth_header != "Bearer admin-token":
-            raise ValueError("Unauthorized")
-        return True
+from typing import Any, Dict
+
+from ccai.webworks.endpoints.restblueprint import RestBlueprint
+from ccai.webworks.routing.exceptions import BadRequest, NotFound
+from ccai.webworks.routing.request import Request
+
+from ccai.timetravelserver.persistence.server_config_store import CONFIG_SCHEMA, ServerConfigStore
+
+from ccai.timetravelwebsite.restapis.versions.v1.apiutils import REQUIRE_ADMIN, json_object, path_text
+from ccai.timetravelwebsite.services import get_session_factory
+
 
 class ServerConfigAPI(RestBlueprint):
-    base_path = "/server-config"
+    base_path = "/api/v1/config"
     tags = ["Server Configuration v1"]
     version = "1.0"
-    access_policy = RequireAdmin()
+    access_policy = REQUIRE_ADMIN
 
-# Mock Database
-MOCK_SERVER_CONFIGS = {
-    "retention_days": {"value": 30, "type": "int", "description": "Data retention period", "is_default": True},
-    "debug_logging": {"value": False, "type": "bool", "description": "Enable debug logging", "is_default": True},
-    "admin_email": {"value": "admin@example.com", "type": "string", "description": "Admin email contact", "is_default": False},
-}
 
-@ServerConfigAPI.read(leaf="")
-def get_all_server_configs() -> Dict[str, Any]:
-    """Get all server configurations"""
-    return MOCK_SERVER_CONFIGS
+def _entry(key: str, value: Any) -> Dict[str, Any]:
+    rtnval = {
+        "key": key,
+        "value": value,
+        "type": CONFIG_SCHEMA[key]["type"].__name__,
+        "default": CONFIG_SCHEMA[key]["default"],
+    }
+    return rtnval
 
-@ServerConfigAPI.read(leaf="/{key}")
-def get_server_config(key: str) -> Dict[str, Any]:
-    """Get a specific configuration value"""
-    if key not in MOCK_SERVER_CONFIGS:
-        raise ValueError("Configuration key not found")
-    return MOCK_SERVER_CONFIGS[key]
 
-@ServerConfigAPI.update(leaf="/{key}")
-def update_server_config(key: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """Update a specific configuration value"""
-    if key not in MOCK_SERVER_CONFIGS:
-        raise ValueError("Configuration key not found")
+@ServerConfigAPI.read(leaf=None)
+def get_all_server_configs(request: Request) -> Dict[str, Any]:
+    """
+        Every configuration key with its value, type and default.
+    """
+    session = get_session_factory()()
+    try:
+        values = ServerConfigStore(session).get_all()
+    finally:
+        session.close()
+    rtnval = {"configuration": [_entry(key, values[key]) for key in CONFIG_SCHEMA]}
+    return rtnval
 
-    if not body or 'value' not in body:
-        raise ValueError("Missing 'value' in request")
 
-    new_value = body['value']
-    expected_type = MOCK_SERVER_CONFIGS[key]['type']
+@ServerConfigAPI.read(leaf="{key}")
+def get_server_config(request: Request) -> Dict[str, Any]:
+    """
+        One configuration key.
+    """
+    key = path_text(request, "key")
+    if key not in CONFIG_SCHEMA:
+        raise NotFound("Configuration key not found")
+    session = get_session_factory()()
+    try:
+        value = ServerConfigStore(session).get(key)
+    finally:
+        session.close()
+    rtnval = _entry(key, value)
+    return rtnval
 
-    # Simple type validation
-    if expected_type == 'int' and (not isinstance(new_value, int) or isinstance(new_value, bool)):
-        raise ValueError("Invalid type, expected int")
-    elif expected_type == 'bool' and not isinstance(new_value, bool):
-        raise ValueError("Invalid type, expected bool")
-    elif expected_type == 'string' and not isinstance(new_value, str):
-        raise ValueError("Invalid type, expected string")
 
-    # Update value
-    MOCK_SERVER_CONFIGS[key]['value'] = new_value
-    MOCK_SERVER_CONFIGS[key]['is_default'] = False
+@ServerConfigAPI.update(leaf="{key}")
+def update_server_config(request: Request) -> Dict[str, Any]:
+    """
+        Set one configuration key.  Body ``{value}``; the value must have the key's type.
+        Listener settings take effect when the server is next started.
+    """
+    key = path_text(request, "key")
+    if key not in CONFIG_SCHEMA:
+        raise NotFound("Configuration key not found")
+    body = json_object(request)
+    if "value" not in body:
+        raise BadRequest("Missing field 'value'.")
 
-    return {"message": "Configuration updated successfully"}
+    session = get_session_factory()()
+    try:
+        store = ServerConfigStore(session)
+        if not store.set(key, body["value"]):
+            raise BadRequest(f"Field 'value' must be of type {CONFIG_SCHEMA[key]['type'].__name__}.")
+        value = store.get(key)
+    finally:
+        session.close()
+    rtnval = _entry(key, value)
+    return rtnval

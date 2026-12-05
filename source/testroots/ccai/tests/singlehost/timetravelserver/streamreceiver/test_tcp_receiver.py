@@ -5,8 +5,9 @@
 """
 
 import socket
-import struct
 import time
+from ccai.testshared.timetravelserver.podformat import encode_handshake, read_reply_line
+
 from ccai.timetravelserver.streamreceiver.tcp_receiver import TcpStreamReceiver
 
 class MockSession:
@@ -45,13 +46,12 @@ def test_tcp_receiver_accepts_connection():
         client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         client.connect(("127.0.0.1", port))
 
-        # Handshake: send length + token
-        token = b"valid_token"
-        client.sendall(struct.pack("!H", len(token)) + token)
+        # Handshake: one JSON line (server spec S3.1, pod F2.2)
+        client.sendall(encode_handshake("valid_token", "proc-1", "sess_1"))
 
         # Receive auth success
-        response = client.recv(1)
-        assert response == b'\x01'
+        response = read_reply_line(client)
+        assert response == {"status": "ok"}
     finally:
         client.close()
         receiver.stop()
@@ -73,13 +73,12 @@ def test_tcp_receiver_auth_rejects():
         client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         client.connect(("127.0.0.1", port))
 
-        # Handshake: send length + token
-        token = b"invalid_token"
-        client.sendall(struct.pack("!H", len(token)) + token)
+        # Handshake: one JSON line (server spec S3.1, pod F2.2)
+        client.sendall(encode_handshake("invalid_token", "proc-1", "sess_1"))
 
         # Receive auth failed
-        response = client.recv(1)
-        assert response == b'\x00'
+        response = read_reply_line(client)
+        assert response["status"] == "error"
     finally:
         client.close()
         receiver.stop()
@@ -160,10 +159,9 @@ def test_tcp_receiver_graceful_stop():
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     client.connect(("127.0.0.1", port))
 
-    token = b"test_token"
-    client.sendall(struct.pack("!H", len(token)) + token)
+    client.sendall(encode_handshake("test_token", "proc-1", "sess_1"))
 
-    assert client.recv(1) == b'\x01'
+    assert read_reply_line(client) == {"status": "ok"}
 
     receiver.stop()
 
@@ -210,9 +208,8 @@ def test_tcp_receiver_data_forwarding():
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     client.connect(("127.0.0.1", port))
 
-    token = b"test_token"
-    client.sendall(struct.pack("!H", len(token)) + token)
-    assert client.recv(1) == b'\x01'
+    client.sendall(encode_handshake("test_token", "proc-1", "sess_1"))
+    assert read_reply_line(client) == {"status": "ok"}
 
     # Send some data
     test_data = b"hello backend"

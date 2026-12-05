@@ -1,7 +1,7 @@
 # S2.3 — Trace Configuration Query and Update: Requirements
 
 ## Overview
-Retrieves and modifies the trace configuration (granularity, inner-portal annotations) on a registered process via its remote-control interface.
+Retrieves and modifies the trace configuration (the pod's trace_calls / trace_lines / trace_variables / record_inner_portals fields) on a registered process via its remote-control interface.
 
 ## User Stories
 
@@ -14,13 +14,13 @@ As a user, I want to update trace granularity and annotation settings remotely s
 ## Requirements (EARS Notation)
 
 ### REQ-S2.3-001: Configuration Query
-WHEN a user requests the trace configuration for a process, THE system SHALL send a `get_trace_config` command to the pod's remote-control server and return the result.
+WHEN a user requests the trace configuration for a process, THE system SHALL send a `get_configuration` command to the pod's remote-control server and return the result.
 
 ### REQ-S2.3-002: Configuration Update
-WHEN a user submits updated trace configuration, THE system SHALL send an `update_trace_config` command to the pod's remote-control server.
+WHEN a user submits updated trace configuration, THE system SHALL send an `update_configuration` command to the pod's remote-control server.
 
 ### REQ-S2.3-003: Supported Settings
-The system shall support querying and updating: `granularity` (call_return, line_level, variable_snapshot), `record_inner_portals` (boolean).
+The system shall support querying and updating the pod's trace configuration fields: `trace_calls`, `trace_lines`, `trace_variables` and `record_inner_portals` (all boolean).  There is no `granularity` setting (decision D18/D28).
 
 ### REQ-S2.3-004: Update Confirmation
 WHEN a configuration update succeeds, THE system SHALL return the updated configuration as confirmed by the pod.

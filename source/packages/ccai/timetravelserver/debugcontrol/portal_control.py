@@ -1,5 +1,5 @@
 import uuid
-from typing import Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -33,43 +33,66 @@ class PortalControlService:
         finally:
             db_session.close()
 
-    def activate_portal(self, process_id: uuid.UUID, portal_name: str) -> bool:
-        """Activate a single portal. Returns True on success."""
+    def activate_portal(self, process_id: uuid.UUID, portal_name: str, *, expression: Optional[str] = None,
+                        once: Optional[bool] = None, capture_id: Optional[str] = None) -> bool:
+        """
+            Activate a single portal (pod command ``activate_portal``, params
+            ``{name, expression?, once?, capture_id?}``).
+
+            The pod answers ``{"status": "ok"}`` on success; an error reply raises
+            :class:`CommandError` from the dispatcher.
+
+            :param process_id: The registered process.
+            :param portal_name: The portal to activate.
+            :param expression: Optional predicate expression evaluated by the pod.
+            :param once: Optional; deactivate the portal after its first pass.
+            :param capture_id: Optional opaque capture id (``^[A-Za-z0-9_-]{1,64}$``).
+
+            :returns: True once the pod confirmed the activation.
+        """
         process = self._process_registry.get_process(process_id)
         if not process:
             raise ValueError(f"Process with ID {process_id} not found.")
         if not process.remote_control_address:
             raise ValueError(f"Process {process_id} has no remote control address.")
 
-        response = self._command_dispatcher.dispatch(
+        params: Dict[str, Any] = {"name": portal_name}
+        if expression is not None:
+            params["expression"] = expression
+        if once is not None:
+            params["once"] = once
+        if capture_id is not None:
+            params["capture_id"] = capture_id
+
+        # A dispatch that returns is an 'ok' reply; an 'error' reply raises CommandError.
+        self._command_dispatcher.dispatch(
             process.remote_control_address,
             "activate_portal",
-            {"portal_name": portal_name}
+            params,
+            token=process.control_credential
         )
 
-        success = response.get("success", False)
-        if success:
-            self._update_snapshot(process_id, portal_name, True)
-        return success
+        self._update_snapshot(process_id, portal_name, True)
+        return True
 
     def deactivate_portal(self, process_id: uuid.UUID, portal_name: str) -> bool:
-        """Deactivate a single portal. Returns True on success."""
+        """Deactivate a single portal (pod command ``deactivate_portal``). Returns True on success."""
         process = self._process_registry.get_process(process_id)
         if not process:
             raise ValueError(f"Process with ID {process_id} not found.")
         if not process.remote_control_address:
             raise ValueError(f"Process {process_id} has no remote control address.")
 
-        response = self._command_dispatcher.dispatch(
+        # A dispatch that returns is an 'ok' reply; an 'error' reply raises CommandError.
+        self._command_dispatcher.dispatch(
             process.remote_control_address,
             "deactivate_portal",
-            {"portal_name": portal_name}
+            {"name": portal_name},
+            token=process.control_credential
         )
 
-        success = response.get("success", False)
-        if success:
-            self._update_snapshot(process_id, portal_name, False)
-        return success
+        self._update_snapshot(process_id, portal_name, False)
+        return True
 
     def activate_portals(self, process_id: uuid.UUID, portal_names: List[str]) -> Dict[str, bool]:
         """Bulk activate. Returns {name: success} map."""

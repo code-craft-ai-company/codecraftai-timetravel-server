@@ -25,7 +25,7 @@ class MockCommandDispatcher(CommandDispatcher):
         self.error = error
         self.dispatch_calls = []
 
-    def dispatch(self, remote_address: str, command: str, params=None):
+    def dispatch(self, remote_address: str, command: str, params=None, *, token=None):
         self.dispatch_calls.append((remote_address, command, params))
         if self.error:
             raise self.error
@@ -40,8 +40,8 @@ def test_discover_returns_portal_list(db: MemoryDatabase):
 
     mock_dispatcher = MockCommandDispatcher(mock_response_data={
         "portals": [
-            {"name": "portal1", "is_active": True},
-            {"name": "portal2", "is_active": False}
+            {"name": "portal1", "active": True},
+            {"name": "portal2", "active": False}
         ]
     })
     service = PortalDiscoveryService(db_session_factory, mock_dispatcher, process_registry)
@@ -73,8 +73,8 @@ def test_discover_updates_snapshots(db: MemoryDatabase):
 
     mock_dispatcher = MockCommandDispatcher(mock_response_data={
         "portals": [
-            {"name": "portal_to_update", "is_active": True},
-            {"name": "new_portal", "is_active": True}
+            {"name": "portal_to_update", "active": True},
+            {"name": "new_portal", "active": True}
         ]
     })
     service = PortalDiscoveryService(db_session_factory, mock_dispatcher, process_registry)

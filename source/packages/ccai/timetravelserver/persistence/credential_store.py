@@ -62,12 +62,23 @@ class CredentialStore:
         return False
 
     def rotate(self, credential_id: str, expires_in_days: Optional[int] = None) -> Optional[Tuple[Credential, str]]:
-        """Rotates a credential by revoking the old one and creating a new one with the same label."""
+        """
+            Rotates a credential by revoking the old one and creating a new one with the same label.
+
+            Only a live credential can be rotated: a revoked or expired credential returns None, so
+            rotation can never turn a dead credential back into a working token.
+        """
         import uuid
         try:
             cred_uuid = uuid.UUID(credential_id)
             old_cred = self._session.query(Credential).filter_by(id=cred_uuid).one()
         except (ValueError, NoResultFound):
+            return None
+
+        if old_cred.revoked_at is not None:
+            return None
+
+        if old_cred.expires_at is not None and old_cred.expires_at < datetime.datetime.utcnow():
             return None
 
         label = old_cred.label

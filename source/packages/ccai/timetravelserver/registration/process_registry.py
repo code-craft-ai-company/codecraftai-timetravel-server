@@ -1,3 +1,4 @@
+import datetime
 import uuid
 from typing import Optional, List, Tuple, Dict, Callable
 from sqlalchemy.orm import Session
@@ -77,6 +78,29 @@ class ProcessRegistry:
             session.commit()
         finally:
             session.close()
+
+    def mark_disconnected(self, process_id: uuid.UUID) -> Optional[RegisteredProcess]:
+        """
+            Force a process into the ``disconnected`` state (an operator's disconnect, server spec
+            S5.1).  Unlike ``RegistrationService.unregister`` it needs no pod credential: the caller
+            is the server's own management API.
+
+            :param process_id: The process.
+
+            :returns: The updated process, or None when there is no such process.
+        """
+        session = self._session_factory()
+        try:
+            process = session.query(RegisteredProcess).filter_by(id=process_id).one_or_none()
+            if process is not None and process.lifecycle_state != "disconnected":
+                process.lifecycle_state = "disconnected"
+                process.disconnected_at = datetime.datetime.utcnow()
+                session.commit()
+                session.refresh(process)
+            rtnval = process
+        finally:
+            session.close()
+        return rtnval
 
     def get_process_count_by_state(self) -> Dict[str, int]:
         """Return count of processes grouped by lifecycle_state."""

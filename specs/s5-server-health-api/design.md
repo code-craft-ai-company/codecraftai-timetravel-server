@@ -10,18 +10,19 @@
 ```json
 {
     "status": "healthy",
-    "uptime_seconds": 86400,
-    "active_connections": 5,
+    "uptime_seconds": 86400.0,
     "registered_process_count": 12,
     "active_session_count": 3,
-    "storage_utilization_bytes": 1048576,
     "components": {
         "database": "ok",
-        "stream_receiver": "ok",
-        "storage_backend": "ok"
+        "storage_backend": "ok",
+        "stream_receiver": "not_hosted"
     }
 }
 ```
+`status` is `degraded` when the database is not available or no trace storage is configured.
+The stream receiver runs outside the HTTP service, so the API reports it as `not_hosted`;
+connection counts and storage utilization are not reported.
 
 ### Module: `health.py` in REST API v1 feature directory.
 

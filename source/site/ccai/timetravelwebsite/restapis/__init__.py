@@ -1,10 +1,15 @@
-import os
+from typing import Any
 
-def register_rest_blueprints(app=None, prefix=None):
-    # This hook is used by the main service to initialize REST APIs.
-    # We call the v1 apply_namespaces to ensure all endpoint modules are imported
-    # and registered with the codecraftai-webworks EndpointRegistry.
-    from ccai.timetravelwebsite.restapis.versions.v1 import apply_namespaces as apply_namespaces_v1
-    apply_namespaces_v1()
 
-    return
+def register_rest_blueprints(webapp: Any) -> int:
+    """
+        Collect the served v1 REST endpoints into the web application's endpoint registry.
+
+        :param webapp: The webworks WebApplication (``establish_webapp_persona``).
+
+        :returns: The number of endpoints registered.
+    """
+    from ccai.timetravelwebsite.restapis.versions.v1 import served_feature_modules
+
+    rtnval = webapp.registry.collect_from(*served_feature_modules())
+    return rtnval

@@ -8,13 +8,27 @@ import threading
 from ccai.timetravelserver.streamreceiver.stream_router import StreamRouter
 
 class MockStorageBackend:
+    """
+        Stand-in for a TraceStorageBackend (write / append / finalize).
+    """
+
     def __init__(self, process_id, session_id):
         self.process_id = process_id
         self.session_id = session_id
+        self.data = bytearray()
         self.committed = False
 
-    def commit(self):
+    def write(self, data, session_id):
+        self.data.extend(data)
+        return f"temp/{session_id}"
+
+    def append(self, reference, data):
+        self.data.extend(data)
+        return True
+
+    def finalize(self, reference):
         self.committed = True
+        return reference.replace("temp/", "final/")
 
 class MockSessionUpdater:
     def __init__(self):
@@ -29,15 +43,15 @@ def test_routing_creates_separate_storage_for_different_processes():
 
     router = StreamRouter(storage_backend_factory=storage_factory)
 
-    storage1 = router.route_stream("proc1", "sess1")
-    storage2 = router.route_stream("proc2", "sess1")
+    writer1 = router.route_stream("proc1", "sess1")
+    writer2 = router.route_stream("proc2", "sess1")
 
-    assert storage1.process_id == "proc1"
-    assert storage2.process_id == "proc2"
-    assert storage1 is not storage2
+    assert writer1.storage_backend.process_id == "proc1"
+    assert writer2.storage_backend.process_id == "proc2"
+    assert writer1 is not writer2
 
-    assert router.get_data_reference("proc1", "sess1") is storage1
-    assert router.get_data_reference("proc2", "sess1") is storage2
+    assert router.get_data_reference("proc1", "sess1") is writer1
+    assert router.get_data_reference("proc2", "sess1") is writer2
 
 def test_routing_creates_separate_storage_for_different_sessions():
     def storage_factory(p_id, s_id):
@@ -45,12 +59,12 @@ def test_routing_creates_separate_storage_for_different_sessions():
 
     router = StreamRouter(storage_backend_factory=storage_factory)
 
-    storage1 = router.route_stream("proc1", "sess1")
-    storage2 = router.route_stream("proc1", "sess2")
+    writer1 = router.route_stream("proc1", "sess1")
+    writer2 = router.route_stream("proc1", "sess2")
 
-    assert storage1.session_id == "sess1"
-    assert storage2.session_id == "sess2"
-    assert storage1 is not storage2
+    assert writer1.storage_backend.session_id == "sess1"
+    assert writer2.storage_backend.session_id == "sess2"
+    assert writer1 is not writer2
 
 def test_concurrent_routing_operations_are_thread_safe():
     def storage_factory(p_id, s_id):
@@ -88,15 +102,34 @@ def test_finalize_route_updates_session_data_reference():
     updater = MockSessionUpdater()
     router = StreamRouter(storage_backend_factory=storage_factory, session_updater=updater)
 
-    storage = router.route_stream("proc1", "sess1")
+    writer = router.route_stream("proc1", "sess1")
+    writer.append(b"trace")
 
-    assert router.get_data_reference("proc1", "sess1") is storage
+    assert router.get_data_reference("proc1", "sess1") is writer
 
     router.finalize_route("proc1", "sess1", "file:///path/to/data")
 
-    assert storage.committed == True
+    assert writer.storage_backend.committed == True
     assert updater.updates["sess1"] == "file:///path/to/data"
     assert router.get_data_reference("proc1", "sess1") is None # Removed from routing table
+
+def test_finalize_route_records_the_final_storage_reference():
+    # MYT-138: finalizing a route finalizes the stored trace and records the backend's final reference.
+    def storage_factory(p_id, s_id):
+        return MockStorageBackend(p_id, s_id)
+
+    updater = MockSessionUpdater()
+    router = StreamRouter(storage_backend_factory=storage_factory, session_updater=updater)
+
+    writer = router.route_stream("proc1", "sess1")
+    writer.append(b"part1")
+    writer.append(b"part2")
+
+    reference = router.finalize_route("proc1", "sess1")
+
+    assert reference == "final/sess1"
+    assert updater.updates["sess1"] == "final/sess1"
+    assert bytes(writer.storage_backend.data) == b"part1part2"
 
 
 if __name__ == "__main__":

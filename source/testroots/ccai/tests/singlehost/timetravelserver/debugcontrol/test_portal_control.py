@@ -25,13 +25,18 @@ class MockCommandDispatcher(CommandDispatcher):
         self.error = error
         self.dispatch_calls = []
 
-    def dispatch(self, remote_address: str, command: str, params=None):
+    def dispatch(self, remote_address: str, command: str, params=None, *, token=None):
         self.dispatch_calls.append((remote_address, command, params))
         if self.error:
             raise self.error
 
-        key = (command, params.get("portal_name")) if params else command
-        return self.mock_responses.get(key, {"success": True})
+        # The pod answers {"status": "ok", "data": {...}} (the dispatcher returns the data) or
+        # {"status": "error", "message": ...} (the dispatcher raises CommandError).
+        key = (command, params.get("name")) if params else command
+        response = self.mock_responses.get(key, {"activated": params.get("name") if params else None})
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 @testbase.attach.parameter(create_memory_database, identifier='db')
@@ -48,7 +53,7 @@ def test_activate_portal_success(db: MemoryDatabase):
 
     assert len(mock_dispatcher.dispatch_calls) == 1
     assert mock_dispatcher.dispatch_calls[0][1] == "activate_portal"
-    assert mock_dispatcher.dispatch_calls[0][2] == {"portal_name": "portal1"}
+    assert mock_dispatcher.dispatch_calls[0][2] == {"name": "portal1"}
 
     session = db_session_factory()
     snapshot = session.query(PortalSnapshot).filter_by(process_id=sample_process_id, portal_name="portal1").one()
@@ -70,7 +75,7 @@ def test_deactivate_portal_success(db: MemoryDatabase):
 
     assert len(mock_dispatcher.dispatch_calls) == 1
     assert mock_dispatcher.dispatch_calls[0][1] == "deactivate_portal"
-    assert mock_dispatcher.dispatch_calls[0][2] == {"portal_name": "portal1"}
+    assert mock_dispatcher.dispatch_calls[0][2] == {"name": "portal1"}
 
     session = db_session_factory()
     snapshot = session.query(PortalSnapshot).filter_by(process_id=sample_process_id, portal_name="portal1").one()
@@ -85,8 +90,8 @@ def test_activate_portals_bulk(db: MemoryDatabase):
     sample_process_id = add_sample_process(db_session_factory)
 
     responses = {
-        ("activate_portal", "portal1"): {"success": True},
-        ("activate_portal", "portal2"): {"success": False}
+        ("activate_portal", "portal1"): {"activated": "portal1"},
+        ("activate_portal", "portal2"): CommandError("Unknown portal: portal2")
     }
     mock_dispatcher = MockCommandDispatcher(mock_responses=responses)
     service = PortalControlService(db_session_factory, mock_dispatcher, process_registry)
@@ -99,7 +104,7 @@ def test_activate_portals_bulk(db: MemoryDatabase):
     assert s1.is_active is True
 
     s2 = session.query(PortalSnapshot).filter_by(portal_name="portal2").one_or_none()
-    assert s2 is None  # since success was false, snapshot wasn't updated
+    assert s2 is None  # since the pod refused, snapshot wasn't updated
     session.close()
 
 

@@ -25,6 +25,12 @@ WHILE a stream is active, THE system SHALL forward received bytes to the trace d
 ### REQ-S3.1-005: Concurrent Connections
 The system shall support multiple simultaneous TCP stream connections up to `max_concurrent_connections` (S0.3).
 
+### REQ-S3.1-007: Handshake
+WHEN a connection is accepted, THE system SHALL read one JSON line `{token, process_id, session_id}` within the handshake timeout and answer one JSON line, `{"status": "ok"}` or `{"status": "error", "message"}` followed by closing the connection.
+
+### REQ-S3.1-008: Idle Connections
+IF a connection does not complete the handshake within the handshake timeout, THEN THE system SHALL close it; pending handshakes are capped separately so they can not exhaust `max_concurrent_connections`.
+
 ### REQ-S3.1-006: Connection Rejection
 IF the maximum concurrent connection limit is reached, THEN THE system SHALL reject new connections with an appropriate error.
 
