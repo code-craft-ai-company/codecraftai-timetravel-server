@@ -1,59 +1,95 @@
 """
     .. module:: ccai.tests.singlehost.timetravelserver.website.restapis.test_debug_sessions_api
     :platform: Darwin, Linux, Unix, Windows
-    :synopsis: Tests for the debug session REST API handlers.
+    :synopsis: The debug session API (server spec S5.4) through webworks requests, backed by
+               DebugSessionManager.
 """
 
-from ccai.timetravelwebsite.restapis.versions.v1.feature.debug_sessions import (
-    MOCK_SESSIONS, RequireAuth, list_sessions, create_session, get_session, close_session
-)
+import uuid
 
-class MockRequest:
-    def __init__(self, headers):
-        self.headers = headers
+import ccai.testbase as testbase
 
-def test_unauthenticated_request_returns_401():
-    policy = RequireAuth()
-    assert not policy.check_access(MockRequest({}))
+from ccai.testshared.timetravelserver.site import ServiceSite, create_service_site
 
-def test_session_create_returns_session_id():
-    MOCK_SESSIONS.clear()
-    data = create_session({"process_id": "proc-test"})
-    assert "id" in data
-    assert data["id"] == "sess-1"
-    assert "sess-1" in MOCK_SESSIONS
-    assert MOCK_SESSIONS["sess-1"]["process_id"] == "proc-test"
 
-def test_list_sessions_with_filtering():
-    MOCK_SESSIONS.clear()
-    MOCK_SESSIONS["sess-1"] = {"id": "sess-1", "process_id": "p1", "status": "active", "start_time": "2023-10-25T10:00:00Z", "end_time": None}
-    MOCK_SESSIONS["sess-2"] = {"id": "sess-2", "process_id": "p1", "status": "closed", "start_time": "2023-10-24T09:00:00Z", "end_time": "2023-10-24T11:00:00Z"}
-    MOCK_SESSIONS["sess-3"] = {"id": "sess-3", "process_id": "p2", "status": "active", "start_time": "2023-10-25T10:00:00Z", "end_time": None}
+USER = ("viewer",)
 
-    data = list_sessions(process_id='p1')
-    assert data['total'] == 2
-    assert len(data['sessions']) == 2
 
-    data = list_sessions(status='closed')
-    assert data['total'] == 1
-    assert data['sessions'][0]['id'] == "sess-2"
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_unauthenticated_request_returns_401(site: ServiceSite):
+    assert site.request("GET", "/api/v1/sessions").status == 401
+    assert site.request("POST", "/api/v1/sessions", body={"process_id": str(uuid.uuid4())}).status == 401
 
-def test_get_session_detail():
-    MOCK_SESSIONS.clear()
-    MOCK_SESSIONS["sess-1"] = {"id": "sess-1", "process_id": "p1", "status": "active", "start_time": "2023-10-25T10:00:00Z", "end_time": None}
 
-    data = get_session("sess-1")
-    assert data['id'] == "sess-1"
-    assert data['process_id'] == "p1"
-    assert data['status'] == "active"
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_session_create_returns_session_id(site: ServiceSite):
+    process_id = site.add_process(lifecycle_state="active")
 
-def test_close_session():
-    MOCK_SESSIONS.clear()
-    MOCK_SESSIONS["sess-1"] = {"id": "sess-1", "process_id": "p1", "status": "active", "start_time": "2023-10-25T10:00:00Z", "end_time": None}
+    response = site.request("POST", "/api/v1/sessions", body={"process_id": str(process_id)}, roles=USER)
 
-    close_session("sess-1")
-    assert MOCK_SESSIONS["sess-1"]["status"] == "closed"
-    assert MOCK_SESSIONS["sess-1"]["end_time"] is not None
+    assert response.status == 200
+    uuid.UUID(response.content["id"])
+    assert response.content["process_id"] == str(process_id)
+    assert response.content["status"] == "active"
+    assert site.request("POST", "/api/v1/sessions", body={"process_id": str(uuid.uuid4())}, roles=USER).status == 404
+    assert site.request("POST", "/api/v1/sessions", body={"process_id": "x"}, roles=USER).status == 400
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_list_sessions_with_filtering(site: ServiceSite):
+    p1 = site.add_process(pid=1)
+    p2 = site.add_process(pid=2)
+    site.add_trace_session(p1, status="active")
+    site.add_trace_session(p1, status="completed")
+    site.add_trace_session(p2, status="active")
+
+    by_process = site.request("GET", "/api/v1/sessions", roles=USER, query={"process_id": str(p1)}).content
+    assert by_process["total"] == 2
+
+    active = site.request("GET", "/api/v1/sessions", roles=USER, query={"process_id": str(p1), "status": "active"}).content
+    assert active["total"] == 1 and active["sessions"][0]["status"] == "active"
+
+    assert site.request("GET", "/api/v1/sessions", roles=USER, query={"status": "bogus"}).status == 400
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_get_session_detail(site: ServiceSite):
+    process_id = site.add_process()
+    session_id = site.add_trace_session(process_id)
+
+    response = site.request("GET", "/api/v1/sessions/{}".format(session_id), roles=USER)
+
+    assert response.status == 200
+    assert response.content["id"] == str(session_id)
+    assert response.content["process_id"] == str(process_id)
+    assert response.content["has_trace_data"] is False
+    assert site.request("GET", "/api/v1/sessions/{}".format(uuid.uuid4()), roles=USER).status == 404
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_close_session(site: ServiceSite):
+    session_id = site.add_trace_session(site.add_process())
+
+    response = site.request("POST", "/api/v1/sessions/{}/close".format(session_id), roles=USER)
+
+    assert response.status == 200
+    assert response.content["status"] == "completed"
+    assert response.content["stopped_at"] is not None
+    again = site.request("POST", "/api/v1/sessions/{}/close".format(session_id), roles=USER)
+    assert again.status == 200 and again.content["stopped_at"] == response.content["stopped_at"]
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_create_after_close_does_not_overwrite_existing_session(site: ServiceSite):
+    # MYT-257: ids are never re-used while a record holds them.
+    process_id = site.add_process()
+    first = site.request("POST", "/api/v1/sessions", body={"process_id": str(process_id)}, roles=USER).content["id"]
+    site.request("POST", "/api/v1/sessions/{}/close".format(first), roles=USER)
+
+    second = site.request("POST", "/api/v1/sessions", body={"process_id": str(process_id)}, roles=USER).content["id"]
+
+    assert second != first
+    assert site.request("GET", "/api/v1/sessions/{}".format(first), roles=USER).content["status"] == "completed"
 
 
 if __name__ == "__main__":

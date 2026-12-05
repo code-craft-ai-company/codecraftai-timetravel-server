@@ -1,75 +1,82 @@
-from typing import Dict, Any
-from ccai.webworks.endpoints.restblueprint import RestBlueprint
-from ccai.webworks.endpoints.accesspolicy import AccessPolicy
+"""
+    .. module:: ccai.timetravelwebsite.restapis.versions.v1.feature.trace_config
+    :platform: Darwin, Linux, Unix, Windows
+    :synopsis: Trace configuration API (server spec S5.3), backed by TraceConfigService (pod
+               commands get_configuration / update_configuration, decision D18/D28).
+"""
 
-class RequireAuth(AccessPolicy):
-    def check_access(self, request: Any) -> bool:
-        auth_header = getattr(request, 'headers', {}).get('Authorization')
-        return bool(auth_header)
+import dataclasses
+
+from typing import Any, Dict
+
+from ccai.webworks.endpoints.restblueprint import RestBlueprint
+from ccai.webworks.routing.exceptions import BadRequest, HTTPException, NotFound
+from ccai.webworks.routing.request import Request
+
+from ccai.timetravelwebsite.restapis.versions.v1.apiutils import (
+    REMOTE_CONTROL_ERRORS, REQUIRE_AUTHENTICATED, json_object, path_uuid, remote_control_failure
+)
+from ccai.timetravelwebsite.services import get_site_services
+
+
+TRACE_CONFIG_FIELDS = ("trace_calls", "trace_lines", "trace_variables", "record_inner_portals")
+
 
 class TraceConfigAPI(RestBlueprint):
-    base_path = "/trace-config"
+    base_path = "/api/v1/processes"
     tags = ["Trace Configuration v1"]
     version = "1.0"
-    access_policy = RequireAuth()
-
-# Mock Database
-MOCK_TRACE_CONFIGS = {
-    "proc-1": {
-        "process_id": "proc-1",
-        "granularity": "call",
-        "max_depth": 5,
-        "track_variables": True
-    },
-    "proc-2": {
-        "process_id": "proc-2",
-        "granularity": "line",
-        "max_depth": 10,
-        "track_variables": False
-    }
-}
-
-VALID_GRANULARITIES = ["call", "line", "exact"]
+    access_policy = REQUIRE_AUTHENTICATED
 
 
-@TraceConfigAPI.read(leaf="/{process_id}")
-def get_trace_config(process_id: str) -> Dict[str, Any]:
-    """Get trace configuration for a specific process"""
-    if process_id not in MOCK_TRACE_CONFIGS:
-        # Return default config if not explicitly set
-        return {
-            "process_id": process_id,
-            "granularity": "call",
-            "max_depth": 5,
-            "track_variables": False
-        }
+def _require_controllable(process_id) -> None:
+    process = get_site_services().process_registry().get_process(process_id)
+    if process is None:
+        raise NotFound("Process not found")
+    if not process.remote_control_address:
+        raise HTTPException(409, "The process has no remote control address.")
+    return
 
-    return MOCK_TRACE_CONFIGS[process_id]
 
-@TraceConfigAPI.update(leaf="/{process_id}")
-def update_trace_config(process_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """Update trace configuration for a specific process"""
+@TraceConfigAPI.read(leaf="{id}/trace-config")
+def get_trace_config(request: Request) -> Dict[str, Any]:
+    """
+        The trace configuration the pod reports.
+    """
+    process_id = path_uuid(request, "id", what="Process")
+    _require_controllable(process_id)
+    try:
+        config = get_site_services().trace_config().get_config(process_id)
+    except REMOTE_CONTROL_ERRORS as xcpt:
+        raise remote_control_failure(xcpt) from xcpt
+    rtnval = {"process_id": str(process_id), "configuration": dataclasses.asdict(config)}
+    return rtnval
+
+
+@TraceConfigAPI.update(leaf="{id}/trace-config")
+def update_trace_config(request: Request) -> Dict[str, Any]:
+    """
+        Update the pod's trace configuration.  Body: any of ``trace_calls``, ``trace_lines``,
+        ``trace_variables``, ``record_inner_portals`` (booleans).  Answers the configuration
+        the pod confirms.
+    """
+    process_id = path_uuid(request, "id", what="Process")
+    body = json_object(request)
+
+    unknown = sorted(set(body) - set(TRACE_CONFIG_FIELDS))
+    if unknown:
+        raise BadRequest(f"Unknown trace configuration fields: {', '.join(unknown)}. "
+                         f"Supported: {', '.join(TRACE_CONFIG_FIELDS)}.")
     if not body:
-        raise ValueError("Missing request body")
+        raise BadRequest(f"Give at least one of: {', '.join(TRACE_CONFIG_FIELDS)}.")
+    for name, value in body.items():
+        if not isinstance(value, bool):
+            raise BadRequest(f"Field '{name}' must be a boolean.")
 
-    if 'granularity' in body and body['granularity'] not in VALID_GRANULARITIES:
-        raise ValueError(f"Invalid granularity. Must be one of: {', '.join(VALID_GRANULARITIES)}")
-
-    # Initialize if not exists
-    if process_id not in MOCK_TRACE_CONFIGS:
-        MOCK_TRACE_CONFIGS[process_id] = {
-            "process_id": process_id,
-            "granularity": "call",
-            "max_depth": 5,
-            "track_variables": False
-        }
-
-    # Update values
-    if 'granularity' in body:
-        MOCK_TRACE_CONFIGS[process_id]['granularity'] = body['granularity']
-    if 'max_depth' in body:
-        MOCK_TRACE_CONFIGS[process_id]['max_depth'] = body['max_depth']
-    if 'track_variables' in body:
-        MOCK_TRACE_CONFIGS[process_id]['track_variables'] = body['track_variables']
-
-    return {"message": "Trace configuration updated successfully"}
+    _require_controllable(process_id)
+    try:
+        config = get_site_services().trace_config().update_config(process_id, **body)
+    except REMOTE_CONTROL_ERRORS as xcpt:
+        raise remote_control_failure(xcpt) from xcpt
+    rtnval = {"process_id": str(process_id), "configuration": dataclasses.asdict(config)}
+    return rtnval

@@ -1,83 +1,112 @@
-from typing import Dict, Any
-from ccai.webworks.endpoints.restblueprint import RestBlueprint
-from ccai.webworks.endpoints.accesspolicy import AccessPolicy
+"""
+    .. module:: ccai.timetravelwebsite.restapis.versions.v1.feature.debug_sessions
+    :platform: Darwin, Linux, Unix, Windows
+    :synopsis: Debug session API (server spec S5.4), backed by DebugSessionManager.
+"""
 
-class RequireAuth(AccessPolicy):
-    def check_access(self, request: Any) -> bool:
-        auth_header = getattr(request, 'headers', {}).get('Authorization')
-        return bool(auth_header)
+import uuid
+
+from typing import Any, Dict, List
+
+from ccai.webworks.endpoints.restblueprint import RestBlueprint
+from ccai.webworks.routing.exceptions import BadRequest, NotFound
+from ccai.webworks.routing.request import Request
+
+from ccai.timetravelserver.persistence.models import TraceSession
+
+from ccai.timetravelwebsite.restapis.versions.v1.apiutils import (
+    REQUIRE_AUTHENTICATED, isoformat, json_object, path_uuid, query_uuid
+)
+from ccai.timetravelwebsite.services import get_site_services
+
+
+SESSION_STATUSES = ("active", "completed")
+
 
 class DebugSessionAPI(RestBlueprint):
-    base_path = "/sessions"
+    base_path = "/api/v1/sessions"
     tags = ["Debug Sessions v1"]
     version = "1.0"
-    access_policy = RequireAuth()
+    access_policy = REQUIRE_AUTHENTICATED
 
-# Mock Database
-MOCK_SESSIONS = {
-    "sess-1": {
-        "id": "sess-1",
-        "process_id": "proc-1",
-        "status": "active",
-        "start_time": "2023-10-25T10:00:00Z",
-        "end_time": None
-    },
-    "sess-2": {
-        "id": "sess-2",
-        "process_id": "proc-2",
-        "status": "closed",
-        "start_time": "2023-10-24T09:00:00Z",
-        "end_time": "2023-10-24T11:00:00Z"
+
+def session_summary(trace_session: TraceSession) -> Dict[str, Any]:
+    """
+        The JSON form of a debug session.
+    """
+    rtnval = {
+        "id": str(trace_session.id),
+        "process_id": str(trace_session.process_id),
+        "status": trace_session.status,
+        "started_at": isoformat(trace_session.started_at),
+        "stopped_at": isoformat(trace_session.stopped_at),
+        "has_trace_data": trace_session.data_reference is not None,
     }
-}
+    return rtnval
 
 
-@DebugSessionAPI.read(leaf="")
-def list_sessions(process_id: str = None, status: str = None) -> Dict[str, Any]:
-    """List debug sessions"""
-    filtered_sessions = list(MOCK_SESSIONS.values())
-    if process_id:
-        filtered_sessions = [s for s in filtered_sessions if s['process_id'] == process_id]
-    if status:
-        filtered_sessions = [s for s in filtered_sessions if s['status'] == status]
+@DebugSessionAPI.read(leaf=None)
+def list_sessions(request: Request) -> Dict[str, Any]:
+    """
+        List debug sessions.  Query: ``process_id``, ``status``.
+    """
+    process_id = query_uuid(request, "process_id")
+    status = request.query_params.get("status") or None
+    if status is not None and status not in SESSION_STATUSES:
+        raise BadRequest(f"Query parameter 'status' must be one of: {', '.join(SESSION_STATUSES)}.")
 
-    return {
-        'total': len(filtered_sessions),
-        'sessions': filtered_sessions
-    }
+    sessions = get_site_services().session_manager().list_sessions(process_id=process_id, status=status)
+    rtnval = {"total": len(sessions), "sessions": [session_summary(s) for s in sessions]}
+    return rtnval
 
-@DebugSessionAPI.create(leaf="")
-def create_session(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Create a new debug session"""
-    if not body or 'process_id' not in body:
-        raise ValueError("Missing process_id")
 
-    new_id = f"sess-{len(MOCK_SESSIONS) + 1}"
-    MOCK_SESSIONS[new_id] = {
-        "id": new_id,
-        "process_id": body['process_id'],
-        "status": "active",
-        "start_time": "2023-10-25T12:00:00Z",
-        "end_time": None
-    }
-    return {"id": new_id, "message": "Session created successfully"}
+@DebugSessionAPI.create(leaf=None)
+def create_session(request: Request) -> Dict[str, Any]:
+    """
+        Start a debug session for a process.  Body ``{process_id, portal_names?}``.
+    """
+    body = json_object(request)
+    try:
+        process_id = uuid.UUID(str(body.get("process_id")))
+    except ValueError as xcpt:
+        raise BadRequest("Field 'process_id' must be a process id.") from xcpt
 
-@DebugSessionAPI.read(leaf="/{id}")
-def get_session(id: str) -> Dict[str, Any]:
-    """Get session detail"""
-    if id not in MOCK_SESSIONS:
-        raise ValueError("Session not found")
-    return MOCK_SESSIONS[id]
+    portal_names: List[str] = body.get("portal_names") or []
+    if not isinstance(portal_names, list) or not all(isinstance(n, str) for n in portal_names):
+        raise BadRequest("Field 'portal_names' must be a list of strings.")
 
-@DebugSessionAPI.create(leaf="/{id}/close")
-def close_session(id: str) -> Dict[str, Any]:
-    """Close a debug session"""
-    if id not in MOCK_SESSIONS:
-        raise ValueError("Session not found")
+    services = get_site_services()
+    if services.process_registry().get_process(process_id) is None:
+        raise NotFound("Process not found")
+    trace_session = services.session_manager().create_session(process_id, portal_names)
+    rtnval = session_summary(trace_session)
+    return rtnval
 
-    if MOCK_SESSIONS[id]['status'] == 'closed':
-        return {"message": "Session is already closed"}
 
-    MOCK_SESSIONS[id]['status'] = 'closed'
-    MOCK_SESSIONS[id]['end_time'] = "2023-10-25T13:00:00Z" # Mock time
-    return {"message": "Session closed successfully"}
+@DebugSessionAPI.read(leaf="{id}")
+def get_session(request: Request) -> Dict[str, Any]:
+    """
+        Debug session detail.
+    """
+    session_id = path_uuid(request, "id", what="Session")
+    trace_session = get_site_services().session_manager().get_session(session_id)
+    if trace_session is None:
+        raise NotFound("Session not found")
+    rtnval = session_summary(trace_session)
+    return rtnval
+
+
+@DebugSessionAPI.create(leaf="{id}/close")
+def close_session(request: Request) -> Dict[str, Any]:
+    """
+        Close a debug session.  Closing a closed session answers its current state.
+    """
+    session_id = path_uuid(request, "id", what="Session")
+    manager = get_site_services().session_manager()
+    trace_session = manager.get_session(session_id)
+    if trace_session is None:
+        raise NotFound("Session not found")
+    if trace_session.status != "completed":
+        trace_session = manager.close_session(session_id)
+    rtnval = session_summary(trace_session)
+    return rtnval

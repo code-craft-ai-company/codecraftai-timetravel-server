@@ -121,6 +121,28 @@ def test_ordering_ascending_and_descending():
     assert res_asc.events[0].timestamp == 1.0
     assert res_asc.events[-1].timestamp == 6.0
 
+def test_search_order_by_function_name_with_portal_events():
+    # MYT-827: events without the sort field (portal markers) must not break the sort.
+    from ccai.timetravelserver.tracedata.events import PortalEnterEvent
+
+    events = [
+        PortalEnterEvent(event_type=EventType.PORTAL_ENTER, timestamp=1.0, process_id="p1",
+                         session_id="s1", portal_name="portal"),
+        create_call(2.0, "/app/a.py", "beta"),
+        create_call(3.0, "/app/a.py", "alpha"),
+    ]
+
+    result = TraceSearchEngine(events).search(SearchQuery(order_by="function_name"))
+
+    assert result.total_count == 3
+    assert [getattr(e, "function_name", None) for e in result.events] == ["alpha", "beta", None]
+
+def test_search_rejects_unknown_order_by():
+    from ccai.testshared.assertions import assert_raises
+
+    with assert_raises(ValueError, match="order_by"):
+        TraceSearchEngine(create_sample_events()).search(SearchQuery(order_by="__class__"))
+
 
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint

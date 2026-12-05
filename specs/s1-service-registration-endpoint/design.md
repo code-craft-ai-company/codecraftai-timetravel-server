@@ -18,7 +18,8 @@ An HTTP endpoint that receives pod registration, validates credentials, and crea
     "pid": 12345,
     "application_name": "string",
     "pod_version": "string",
-    "remote_control_address": "host:port"
+    "remote_control_address": "host:port",
+    "instance_credential": "string"
 }
 ```
 
@@ -37,7 +38,10 @@ An HTTP endpoint that receives pod registration, validates credentials, and crea
 4. Query `RegisteredProcess` by (host, pid).
 5. If exists → update fields, set state to `registered`.
 6. If not exists → create new `RegisteredProcess`.
-7. Return process_id and status.
+7. Store `instance_credential` (optional for older pods) as the process's control credential; every
+   remote control command to the process presents it as `token` (decision D18/D28, MYT-288).
+8. On re-registration reset `registered_at` and clear `last_heartbeat_at` / `disconnected_at`.
+9. Return process_id and status.
 
 ### Module Layout
 ```

@@ -1,72 +1,272 @@
+"""
+    The time travel server's service entry point, built on codecraftai-webworks.
 
-import logging
+    Importing this module has no side effects.  :func:`create_service_app` establishes the web
+    application persona, brings the database schema up to date, configures the services the
+    endpoint handlers use, collects the v1 endpoints, puts webworks authentication in front of
+    them and returns the ASGI application; an ASGI server can call it as an application
+    factory.  :func:`serve_service` (and running the module) serves it with the webworks
+    production server.
+
+    Access: the pod endpoints (``/api/v1/processes/register|unregister|heartbeat``) authenticate
+    the pod's credential in the request body and ``/api/v1/health`` is public; every other
+    endpoint needs an authenticated subject (credentials and server configuration need the
+    ``admin`` role), so the authenticators of the deployment are passed to
+    :func:`create_service_app`.  Without one those endpoints answer 401.
+
+    Listener (decision D2): the API binds the configured ``listen_address``/``listen_port``
+    (default 127.0.0.1:8080).  A non-loopback bind needs TLS (``tls_enabled`` with
+    ``tls_cert_path``/``tls_key_path``) or the explicit opt-out ``allow_insecure_remote_listen``;
+    otherwise :func:`serve_service` raises ConfigurationError before anything is bound.
+
+    Environment:
+
+    * ``TIMETRAVEL_PRESENCE_DIR`` -- the service's presence directory (default ``~/timetravelserver``).
+    * ``TIMETRAVEL_DATABASE_URL`` -- the SQLAlchemy URL of the server database (default: SQLite
+      ``time_travel_server.db`` in the presence directory).
+    * ``TIMETRAVEL_TRACE_DIR`` -- where trace data is stored (default: ``traces`` in the presence
+      directory).
+"""
+
 import os
 
-from flask import Flask, url_for
-from flask_restx import apidoc
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Sequence
 
-from aqueue import environment
+APPLICATION_NAME = "timetravelserver"
 
-# Setup the automation kit as a service for configuration and logging
-# by importing the 'service' environment module
-import akit.environment.service
+PRESENCE_DIR_VARIABLE = "TIMETRAVEL_PRESENCE_DIR"
+DATABASE_URL_VARIABLE = "TIMETRAVEL_DATABASE_URL"
+TRACE_DIR_VARIABLE = "TIMETRAVEL_TRACE_DIR"
 
-from restapis import register_rest_blueprints
-#from website import register_website_blueprints
+# The pod endpoints and the health probe carry no webworks access policy; every other endpoint
+# does, and the dispatcher enforces it.  Authentication is therefore optional at the
+# middleware and the endpoint policies decide.
+AUTHENTICATION_OPTIONAL_PATTERNS = ["/**"]
 
-DIR_THIS = os.path.dirname(__file__)
-DIR_STATIC = os.path.join(DIR_THIS, "website", "static")
-DIR_TEMPLATES = os.path.join(DIR_THIS, "website", "templates")
 
-logger = logging.getLogger("scms")
+def get_presence_dir() -> str:
+    """
+        The service's presence directory.
+    """
+    rtnval = os.environ.get(PRESENCE_DIR_VARIABLE) or os.path.join(os.path.expanduser("~"), APPLICATION_NAME)
+    return rtnval
 
-app = Flask(__name__, template_folder=DIR_TEMPLATES, static_folder=DIR_STATIC)
-app.config.SWAGGER_UI_JSONEDITOR = True
-app.config.TEMPLATES_AUTO_RELOAD = True
 
-if environment.DEVELOPER_MODE:
-    app.debug = True
+def get_database_url(presence_dir: str) -> str:
+    """
+        The SQLAlchemy URL of the server database.
 
-# Prevent flask-restplus from registering docs so we
-# can customize the route
-app.extensions.setdefault("restplus", {
-    "apidoc_registered": True
-})
+        :param presence_dir: The service's presence directory.
+    """
+    rtnval = os.environ.get(DATABASE_URL_VARIABLE)
+    if not rtnval:
+        rtnval = "sqlite:///" + os.path.join(presence_dir, "time_travel_server.db")
+    return rtnval
 
-# Register the URL route blueprints
-register_rest_blueprints(app, "api")
-#register_website_blueprints(app)
 
-# Setup route redirect for the documentation
-redirect_apidoc = apidoc.Apidoc('restplus_doc', apidoc.__name__,
-    template_folder='templates',
-    static_folder='static',
-    static_url_path='/api/swaggerui')
+def get_trace_dir(presence_dir: str) -> str:
+    """
+        The directory trace data is stored in.
 
-@redirect_apidoc.add_app_template_global
-def swagger_static(filename):
-    static_url = url_for('restplus_doc.static', filename=filename )
-    logger.critical("filename: %s" % filename)
-    return static_url
+        :param presence_dir: The service's presence directory.
+    """
+    rtnval = os.environ.get(TRACE_DIR_VARIABLE) or os.path.join(presence_dir, "traces")
+    return rtnval
 
-app.register_blueprint(redirect_apidoc)
 
-# =================================================================
-# This main entry point is utilized for debug runs only, when we
-# install our service into NGINX and use Green Unicorn, the service
-# is launch by Green Unicorn by referencing the 'app' instance in
-# this module.
-def service_pycis_backend_main():
-    debug_mode = environment.DEBUG
+@dataclass(frozen=True)
+class ListenSettings:
+    """
+        Where and how the HTTP API listens.
+    """
+    host: str
+    port: int
+    tls_enabled: bool
+    tls_cert_path: str
+    tls_key_path: str
+    allow_insecure_remote: bool
 
-    # We dont want to pass the debug flag if we are using
-    # Visual Studio Code for debugging
-    if environment.DEVELOPER_MODE:
-        debug_mode = False
 
-    app.run(port=8888, debug=debug_mode)
+def read_listen_settings(session_factory: Callable[[], Any], *, host: Optional[str] = None,
+                         port: Optional[int] = None) -> ListenSettings:
+    """
+        The HTTP API listener settings from the server configuration (S0.3), with optional
+        overrides of the address and port.
 
+        :param session_factory: Creates a database session.
+        :param host: Overrides ``listen_address``.
+        :param port: Overrides ``listen_port``.
+    """
+    from ccai.timetravelserver.persistence.server_config_store import ServerConfigStore
+
+    session = session_factory()
+    try:
+        store = ServerConfigStore(session)
+        rtnval = ListenSettings(
+            host=host if host is not None else store.get("listen_address"),
+            port=port if port is not None else store.get("listen_port"),
+            tls_enabled=store.get("tls_enabled"),
+            tls_cert_path=store.get("tls_cert_path"),
+            tls_key_path=store.get("tls_key_path"),
+            allow_insecure_remote=store.get("allow_insecure_remote_listen"),
+        )
+    finally:
+        session.close()
+    return rtnval
+
+
+def check_api_listen_settings(settings: ListenSettings) -> None:
+    """
+        Refuse an HTTP API listener that would accept plaintext requests from other hosts
+        (decision D2), and a TLS listener whose certificate or key can not be loaded.
+
+        :raises ConfigurationError: When the settings are not allowed or not usable.
+    """
+    from ccai.timetravelserver.streamreceiver.tcp_receiver import check_listen_policy
+    from ccai.timetravelserver.streamreceiver.tcp_receiver import create_server_ssl_context
+
+    check_listen_policy(settings.host, tls_enabled=settings.tls_enabled,
+                        allow_insecure_remote=settings.allow_insecure_remote, purpose="HTTP API requests")
+    if settings.tls_enabled:
+        create_server_ssl_context(settings.tls_cert_path, settings.tls_key_path)
     return
 
+
+def create_service_app(*, presence_dir: Optional[str] = None, database_url: Optional[str] = None,
+                       authenticators: Sequence[Any] = (), start_health_checker: bool = True) -> Any:
+    """
+        Build the time travel service and return its ASGI application.
+
+        :param presence_dir: The presence directory; defaults to :func:`get_presence_dir`.
+        :param database_url: The database URL; defaults to :func:`get_database_url`.
+        :param authenticators: webworks authenticators that identify API users; their
+                               principals' roles are checked against the endpoint policies.
+        :param start_health_checker: Start the background check that marks processes whose
+                                     heartbeats stopped as stale/unreachable.
+
+        :returns: The ASGI application.
+    """
+    from ccai.webworks.webapplication import establish_webapp_persona
+
+    from ccai.timetravelserver.debugcontrol.command_dispatcher import CommandDispatcher
+    from ccai.timetravelserver.persistence.engine import create_db_engine
+    from ccai.timetravelserver.persistence.engine import create_session_factory
+    from ccai.timetravelserver.persistence.engine import upgrade_database
+    from ccai.timetravelserver.persistence.trace_storage import FilesystemTraceStorage
+    from ccai.timetravelserver.registration.heartbeat import HealthChecker
+
+    from ccai.timetravelwebsite.restapis import register_rest_blueprints
+    from ccai.timetravelwebsite.services import configure_site_services
+
+    if presence_dir is None:
+        presence_dir = get_presence_dir()
+    os.makedirs(presence_dir, exist_ok=True)
+
+    if database_url is None:
+        database_url = get_database_url(presence_dir)
+
+    upgrade_database(database_url)
+
+    webapp = establish_webapp_persona(
+        name=APPLICATION_NAME,
+        logger_name=APPLICATION_NAME,
+        log_basename=APPLICATION_NAME,
+        presence_dir=presence_dir,
+    )
+
+    engine = create_db_engine(database_url)
+    session_factory = create_session_factory(engine)
+    configure_site_services(
+        session_factory=session_factory,
+        command_dispatcher=CommandDispatcher(),
+        trace_storage=FilesystemTraceStorage(get_trace_dir(presence_dir)),
+    )
+
+    register_rest_blueprints(webapp)
+
+    webapp.startup()
+
+    for authenticator in authenticators:
+        webapp.register_authenticator(authenticator)
+    webapp.configure_auth_middleware(optional_patterns=AUTHENTICATION_OPTIONAL_PATTERNS)
+
+    if start_health_checker:
+        HealthChecker(session_factory).start()
+
+    rtnval = webapp.asgi_app
+    return rtnval
+
+
+def serve_service(*, presence_dir: Optional[str] = None, database_url: Optional[str] = None,
+                  host: Optional[str] = None, port: Optional[int] = None,
+                  authenticators: Sequence[Any] = (), server_factory: Optional[Callable[..., Any]] = None) -> int:
+    """
+        Serve the service with the webworks production server (one worker).
+
+        The listener settings are checked before the application is built or anything is
+        bound: a non-loopback address without TLS raises ConfigurationError unless
+        ``allow_insecure_remote_listen`` is set.
+
+        :param presence_dir: The presence directory; defaults to :func:`get_presence_dir`.
+        :param database_url: The database URL; defaults to :func:`get_database_url`.
+        :param host: Overrides the configured ``listen_address``.
+        :param port: Overrides the configured ``listen_port``.
+        :param authenticators: webworks authenticators for API users.
+        :param server_factory: Builds the server from ``app_factory`` and ``config``; defaults
+                               to ``ProductionServer``.
+
+        :returns: The server's exit code.
+    """
+    from ccai.webworks.prodserver.productionserver import ProductionServer
+    from ccai.webworks.prodserver.serverconfig import ServerConfig
+
+    from ccai.timetravelserver.persistence.engine import create_db_engine
+    from ccai.timetravelserver.persistence.engine import create_session_factory
+    from ccai.timetravelserver.persistence.engine import upgrade_database
+
+    if presence_dir is None:
+        presence_dir = get_presence_dir()
+    os.makedirs(presence_dir, exist_ok=True)
+    if database_url is None:
+        database_url = get_database_url(presence_dir)
+    if server_factory is None:
+        server_factory = ProductionServer
+
+    upgrade_database(database_url)
+    engine = create_db_engine(database_url)
+    try:
+        settings = read_listen_settings(create_session_factory(engine), host=host, port=port)
+    finally:
+        engine.dispose()
+
+    check_api_listen_settings(settings)
+
+    config = ServerConfig(
+        host=settings.host,
+        port=settings.port,
+        workers=1,
+        ssl_certfile=settings.tls_cert_path if settings.tls_enabled else None,
+        ssl_keyfile=settings.tls_key_path if settings.tls_enabled else None,
+    )
+
+    def app_factory():
+        rtnval = create_service_app(presence_dir=presence_dir, database_url=database_url,
+                                    authenticators=authenticators)
+        return rtnval
+
+    server = server_factory(app_factory=app_factory, config=config)
+    rtnval = server.serve()
+    return rtnval
+
+
+def main() -> int:
+    """
+        Serve the service with the configured listener settings.
+    """
+    rtnval = serve_service()
+    return rtnval
+
+
 if __name__ == "__main__":
-    service_pycis_backend_main()
+    raise SystemExit(main())

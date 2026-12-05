@@ -4,6 +4,9 @@ from typing import List, Optional, Set, Iterable
 from ccai.timetravelserver.tracedata.events import TraceEvent, EventType
 from ccai.timetravelserver.tracedata.portal_filter import PortalScopeFilter
 
+# The event fields a search can be ordered by.
+ORDER_BY_FIELDS = ("timestamp", "file_name", "function_name", "line_number")
+
 @dataclass
 class SearchQuery:
     portals: Optional[Set[str]] = None
@@ -81,8 +84,21 @@ class TraceSearchEngine:
                 matched_events.append(event)
 
         # Step 3: Sorting
-        # For now, we mainly support sorting by timestamp
-        matched_events.sort(key=lambda e: getattr(e, query.order_by, e.timestamp), reverse=not query.ascending)
+        if query.order_by not in ORDER_BY_FIELDS:
+            raise ValueError(
+                "Unsupported order_by {!r}; expected one of: {}".format(query.order_by, ", ".join(ORDER_BY_FIELDS))
+            )
+
+        order_by = query.order_by
+
+        def sort_key(event: TraceEvent):
+            # Events that lack the field (portal and gateway markers) sort after the ones that
+            # have it, and ties keep timestamp order, so the key never compares a str to a float.
+            value = getattr(event, order_by, None)
+            rtnval = (value is None, value if value is not None else "", event.timestamp)
+            return rtnval
+
+        matched_events.sort(key=sort_key, reverse=not query.ascending)
 
         # Step 4: Pagination
         total_count = len(matched_events)

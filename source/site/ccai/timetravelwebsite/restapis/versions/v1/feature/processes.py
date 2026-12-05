@@ -1,130 +1,144 @@
-from typing import Dict, Any
-from ccai.webworks.endpoints.restblueprint import RestBlueprint
-from ccai.webworks.endpoints.accesspolicy import AccessPolicy
+"""
+    .. module:: ccai.timetravelwebsite.restapis.versions.v1.feature.processes
+    :platform: Darwin, Linux, Unix, Windows
+    :synopsis: Process management API (server spec S5.1), backed by ProcessRegistry and
+               MetadataRefreshService.
 
-# Very basic authentication policy implementation since we don't have the full webworks auth context
-class RequireAuth(AccessPolicy):
-    def check_access(self, request: Any) -> bool:
-        auth_header = getattr(request, 'headers', {}).get('Authorization')
-        return bool(auth_header)
+    Pod registration, unregistration and heartbeat (S1.1-S1.3) are served by
+    :mod:`ccai.timetravelwebsite.restapis.versions.v1.feature.registration`.
+"""
+
+from typing import Any, Dict
+
+from ccai.webworks.endpoints.restblueprint import RestBlueprint
+from ccai.webworks.routing.exceptions import BadRequest, HTTPException, NotFound
+from ccai.webworks.routing.request import Request
+
+from ccai.timetravelserver.persistence.models import RegisteredProcess
+from ccai.timetravelserver.registration.process_registry import InvalidProcessStateError
+
+from ccai.timetravelwebsite.restapis.versions.v1.apiutils import (
+    REQUIRE_AUTHENTICATED, isoformat, path_uuid, query_int
+)
+from ccai.timetravelwebsite.services import get_site_services
+
+
+LIFECYCLE_STATES = ("registered", "active", "stale", "unreachable", "disconnected")
+SORT_FIELDS = ("registered_at", "last_heartbeat_at", "application_name", "host", "lifecycle_state")
+
 
 class ProcessAPI(RestBlueprint):
-    base_path = "/processes"
+    base_path = "/api/v1/processes"
     tags = ["Process Management v1"]
     version = "1.0"
-    access_policy = RequireAuth()
+    access_policy = REQUIRE_AUTHENTICATED
 
-# Mock Database
-MOCK_PROCESSES = {
-    "proc-1": {
-        "id": "proc-1",
-        "name": "service-a",
-        "state": "connected",
-        "uptime_seconds": 120,
-        "environment": {"ENV": "production"},
-        "arguments": ["--config", "config.yml"],
-        "metadata": {"version": "1.0.0"}
-    },
-    "proc-2": {
-        "id": "proc-2",
-        "name": "service-b",
-        "state": "disconnected",
-        "uptime_seconds": 3600,
-        "environment": {"ENV": "staging"},
-        "arguments": ["--debug"],
-        "metadata": {"version": "1.1.0"}
+
+def process_summary(process: RegisteredProcess) -> Dict[str, Any]:
+    """
+        The JSON form of a registered process.  The control credential is never included.
+    """
+    rtnval = {
+        "id": str(process.id),
+        "host": process.host,
+        "pid": process.pid,
+        "application_name": process.application_name,
+        "pod_version": process.pod_version,
+        "remote_control_address": process.remote_control_address,
+        "lifecycle_state": process.lifecycle_state,
+        "registered_at": isoformat(process.registered_at),
+        "last_heartbeat_at": isoformat(process.last_heartbeat_at),
+        "disconnected_at": isoformat(process.disconnected_at),
     }
-}
+    return rtnval
 
-# The request parameter types in webworks would normally be matched against function arguments
-# Assuming query params are passed to kwargs or can be accessed through the request context.
-# We will just write basic function signatures that return dicts.
 
-@ProcessAPI.read(leaf="")
-def list_processes(state: str = None, page: int = 1, per_page: int = 10) -> Dict[str, Any]:
-    """List processes with pagination, filtering, sorting"""
-    filtered_processes = list(MOCK_PROCESSES.values())
-    if state:
-        filtered_processes = [p for p in filtered_processes if p['state'] == state]
+@ProcessAPI.read(leaf=None)
+def list_processes(request: Request) -> Dict[str, Any]:
+    """
+        List processes.  Query: ``state``, ``search`` (application name or host), ``sort_by``,
+        ``offset``, ``limit`` (1-500, default 50).
+    """
+    state = request.query_params.get("state") or None
+    if state is not None and state not in LIFECYCLE_STATES:
+        raise BadRequest(f"Query parameter 'state' must be one of: {', '.join(LIFECYCLE_STATES)}.")
 
-    start = (page - 1) * per_page
-    end = start + per_page
-    paginated_processes = filtered_processes[start:end]
+    sort_by = request.query_params.get("sort_by") or "registered_at"
+    if sort_by not in SORT_FIELDS:
+        raise BadRequest(f"Query parameter 'sort_by' must be one of: {', '.join(SORT_FIELDS)}.")
 
-    return {
-        'total': len(filtered_processes),
-        'processes': paginated_processes
+    search = request.query_params.get("search") or None
+    offset = query_int(request, "offset", default=0, minimum=0, maximum=2**31)
+    limit = query_int(request, "limit", default=50, minimum=1, maximum=500)
+
+    processes, total = get_site_services().process_registry().list_processes(
+        state=state, search=search, sort_by=sort_by, offset=offset, limit=limit
+    )
+
+    rtnval = {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "processes": [process_summary(p) for p in processes],
     }
+    return rtnval
 
-@ProcessAPI.read(leaf="/{id}")
-def get_process(id: str) -> Dict[str, Any]:
-    """Get process detail"""
-    if id not in MOCK_PROCESSES:
-        raise ValueError("Process not found") # Will be caught by webworks error handlers
-    return MOCK_PROCESSES[id]
 
-@ProcessAPI.delete(leaf="/{id}")
-def delete_process(id: str) -> Dict[str, Any]:
-    """Delete disconnected process"""
-    if id not in MOCK_PROCESSES:
-        raise ValueError("Process not found")
+@ProcessAPI.read(leaf="{id}")
+def get_process(request: Request) -> Dict[str, Any]:
+    """
+        Process detail.
+    """
+    process_id = path_uuid(request, "id", what="Process")
+    process = get_site_services().process_registry().get_process(process_id)
+    if process is None:
+        raise NotFound("Process not found")
+    rtnval = process_summary(process)
+    return rtnval
 
-    if MOCK_PROCESSES[id]['state'] != 'disconnected':
-        raise ValueError("Can only delete disconnected processes")
 
-    del MOCK_PROCESSES[id]
-    return {"message": "Process deleted successfully"}
+@ProcessAPI.delete(leaf="{id}")
+def delete_process(request: Request) -> Dict[str, Any]:
+    """
+        Delete a disconnected process and its records (409 for a process that is not disconnected).
+    """
+    process_id = path_uuid(request, "id", what="Process")
+    registry = get_site_services().process_registry()
+    if registry.get_process(process_id) is None:
+        raise NotFound("Process not found")
+    try:
+        registry.delete_process(process_id)
+    except InvalidProcessStateError as xcpt:
+        raise HTTPException(409, str(xcpt)) from xcpt
+    rtnval = {"id": str(process_id), "deleted": True}
+    return rtnval
 
-@ProcessAPI.create(leaf="/{id}/refresh")
-def refresh_process(id: str) -> Dict[str, Any]:
-    """Trigger metadata refresh"""
-    if id not in MOCK_PROCESSES:
-        raise ValueError("Process not found")
 
-    return {"message": "Refresh triggered successfully"}
+@ProcessAPI.create(leaf="{id}/refresh")
+def refresh_process(request: Request) -> Dict[str, Any]:
+    """
+        Refresh a process's portals and trace configuration from its pod.
+    """
+    process_id = path_uuid(request, "id", what="Process")
+    result = get_site_services().metadata_refresh().refresh(process_id)
+    if not result.success:
+        if result.error_message == "Process not found":
+            raise NotFound("Process not found")
+        if result.error_message is not None and result.error_message.startswith("Cannot refresh"):
+            raise HTTPException(409, result.error_message)
+        raise HTTPException(502, f"The process could not be refreshed: {result.error_message}")
+    rtnval = {"id": str(process_id), "refreshed": True, "metadata": result.updated_data}
+    return rtnval
 
-@ProcessAPI.create(leaf="/{id}/disconnect")
-def disconnect_process(id: str) -> Dict[str, Any]:
-    """Disconnect a process"""
-    if id not in MOCK_PROCESSES:
-        raise ValueError("Process not found")
 
-    MOCK_PROCESSES[id]['state'] = 'disconnected'
-    return {"message": "Process disconnected successfully"}
-
-@ProcessAPI.create(leaf="/register")
-def register_process(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Register a new process"""
-    if not body or 'name' not in body:
-        raise ValueError("Missing required fields")
-
-    new_id = f"proc-{len(MOCK_PROCESSES) + 1}"
-    MOCK_PROCESSES[new_id] = {
-        "id": new_id,
-        "name": body['name'],
-        "state": "connected",
-        "uptime_seconds": 0,
-        "environment": body.get('environment', {}),
-        "arguments": body.get('arguments', []),
-        "metadata": {}
-    }
-    # Return 201 equivalent dict (assuming webworks wraps this)
-    return {"id": new_id, "message": "Process registered successfully"}
-
-@ProcessAPI.create(leaf="/{id}/unregister")
-def unregister_process(id: str) -> Dict[str, Any]:
-    """Unregister a process"""
-    if id not in MOCK_PROCESSES:
-        raise ValueError("Process not found")
-
-    MOCK_PROCESSES[id]['state'] = 'disconnected'
-    return {"message": "Process unregistered successfully"}
-
-@ProcessAPI.create(leaf="/{id}/heartbeat")
-def heartbeat_process(id: str) -> Dict[str, Any]:
-    """Send heartbeat for a process"""
-    if id not in MOCK_PROCESSES:
-        raise ValueError("Process not found")
-
-    MOCK_PROCESSES[id]['state'] = 'connected'
-    return {"message": "Heartbeat received"}
+@ProcessAPI.create(leaf="{id}/disconnect")
+def disconnect_process(request: Request) -> Dict[str, Any]:
+    """
+        Force a process into the ``disconnected`` state.
+    """
+    process_id = path_uuid(request, "id", what="Process")
+    process = get_site_services().process_registry().mark_disconnected(process_id)
+    if process is None:
+        raise NotFound("Process not found")
+    rtnval = process_summary(process)
+    return rtnval

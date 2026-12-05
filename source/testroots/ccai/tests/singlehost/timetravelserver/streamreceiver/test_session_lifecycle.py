@@ -4,27 +4,59 @@
     :synopsis: Tests for the StreamSessionLifecycle.
 """
 
+import os
+import shutil
 import socket
+import tempfile
 import threading
 import time
+
+from ccai.testshared.timetravelserver.podformat import POD_CALL, encode_pod_record
+
+from ccai.timetravelserver.persistence.trace_storage import FilesystemTraceStorage
+from ccai.timetravelserver.persistence.trace_storage.backend_abc import TraceStorageBackend
+from ccai.timetravelserver.streamreceiver.base_receiver import StreamHandshake
 from ccai.timetravelserver.streamreceiver.session_lifecycle import StreamSessionLifecycle
 
-class MockStorageBackend:
+class MockStorageBackend(TraceStorageBackend):
+    """
+        An in-memory TraceStorageBackend (write / append / finalize) that records the calls.
+    """
+
     def __init__(self):
         self.data = bytearray()
-        self.flushed = False
+        self.session_ids = []
+        self.finalized = []
         self.committed = False
-        self.flush_count = 0
 
-    def append(self, chunk):
-        self.data.extend(chunk)
+    def write(self, data, session_id):
+        self.session_ids.append(session_id)
+        self.data.extend(data)
+        return f"temp/{session_id}"
 
-    def flush(self):
-        self.flushed = True
-        self.flush_count += 1
+    def append(self, reference, data):
+        self.data.extend(data)
+        return True
 
-    def commit(self):
+    def finalize(self, reference):
+        self.finalized.append(reference)
         self.committed = True
+        return reference.replace("temp/", "final/")
+
+    def read(self, reference):
+        return bytes(self.data)
+
+    def list_references(self):
+        return []
+
+    def delete(self, reference):
+        return False
+
+    def exists(self, reference):
+        return False
+
+    def list_expired(self, cutoff_time):
+        return []
 
 def test_session_full_lifecycle():
     server_sock, client_sock = socket.socketpair()
@@ -51,7 +83,9 @@ def test_session_full_lifecycle():
     assert storage.data == test_data
     assert storage.committed == True
 
-def test_session_flush_acknowledgement():
+def test_session_never_writes_control_frames():
+    # The stream carries no control frames (decision D18/D28, MYT-522): payload text such as
+    # "FLUSH" is stored as received and nothing is sent back to the pod.
     server_sock, client_sock = socket.socketpair()
     storage = MockStorageBackend()
 
@@ -60,20 +94,29 @@ def test_session_flush_acknowledgement():
     session_thread = threading.Thread(target=session.run, daemon=True)
     session_thread.start()
 
-    # Send data with flush marker
-    client_sock.sendall(b"data FLUSH")
+    record = encode_pod_record(POD_CALL, filename="/app/cache.py", lineno=10,
+                               payload={"function_name": "configure", "args": ["CACHE_FLUSH_INTERVAL"],
+                                        "kwargs": None})
+    client_sock.sendall(b"data FLUSH" + record)
+    client_sock.shutdown(socket.SHUT_WR)
 
-    # Client should receive ACK
+    session_thread.join(timeout=2.0)
+
     client_sock.settimeout(1.0)
-    ack = client_sock.recv(1024)
-    assert ack == b"ACK"
-
-    time.sleep(0.1)
-    assert b"data FLUSH" in storage.data
-    assert storage.flushed == True
-
+    received = b""
+    try:
+        while True:
+            chunk = client_sock.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+    except (socket.timeout, OSError):
+        # Nothing to read: the session sent no reply.
+        pass
     client_sock.close()
-    session_thread.join(timeout=1.0)
+
+    assert received == b""
+    assert bytes(storage.data) == b"data FLUSH" + record
     assert storage.committed == True
 
 def test_session_abrupt_disconnect():
@@ -121,8 +164,9 @@ def test_session_partial_write_retry_logic():
 def test_session_finalize_commits_data_atomically():
     server_sock, client_sock = socket.socketpair()
     storage = MockStorageBackend()
+    finalized = []
 
-    session = StreamSessionLifecycle(server_sock, "token123", storage)
+    session = StreamSessionLifecycle(server_sock, "token123", storage, on_finalized=finalized.append)
 
     session_thread = threading.Thread(target=session.run, daemon=True)
     session_thread.start()
@@ -136,6 +180,47 @@ def test_session_finalize_commits_data_atomically():
     session_thread.join(timeout=1.0)
 
     assert storage.committed == True # Finalized and committed
+    assert len(storage.finalized) == 1
+    assert finalized == [session.final_reference]
+
+def test_session_stores_under_handshake_session_id():
+    server_sock, client_sock = socket.socketpair()
+    storage = MockStorageBackend()
+    handshake = StreamHandshake(token="token123", process_id="proc-1", session_id="capture_01")
+
+    client_sock.sendall(b"data")
+    client_sock.shutdown(socket.SHUT_WR)
+    session = StreamSessionLifecycle(server_sock, handshake, storage)
+    session.run()
+    client_sock.close()
+
+    assert storage.session_ids == ["capture_01"]
+    assert session.final_reference == "final/capture_01"
+
+def test_session_persists_stream_with_filesystem_storage():
+    # MYT-138: the session drives the real TraceStorageBackend interface.
+    base = tempfile.mkdtemp(prefix="ttserver_session_")
+    try:
+        storage = FilesystemTraceStorage(base)
+        server_sock, client_sock = socket.socketpair()
+        payload = b"trace-bytes-0123456789" * 500
+        handshake = StreamHandshake(token="secret", process_id="proc-1", session_id="sess_1")
+
+        session = StreamSessionLifecycle(server_sock, handshake, storage)
+        session_thread = threading.Thread(target=session.run, daemon=True)
+        session_thread.start()
+
+        client_sock.sendall(payload)
+        client_sock.shutdown(socket.SHUT_WR)
+        session_thread.join(timeout=5.0)
+        client_sock.close()
+
+        assert session.final_reference is not None
+        assert storage.read(session.final_reference) == payload
+        assert os.path.dirname(session.final_reference) == str(storage.final_dir)
+        assert os.listdir(storage.temp_dir) == []
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":

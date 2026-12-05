@@ -1,7 +1,7 @@
 # S3.4 — Stream Session Lifecycle: Requirements
 
 ## Overview
-Manages the lifecycle of an individual data stream connection: handshake, active reception, flush acknowledgement, and orderly close.
+Manages the lifecycle of an individual data stream connection: handshake, active reception, and orderly close.
 
 ## User Stories
 
@@ -17,7 +17,7 @@ WHEN a stream connection is accepted, THE system SHALL complete an authenticatio
 WHILE in active reception phase, THE system SHALL continuously read data from the stream and write it to the trace storage backend.
 
 ### REQ-S3.4-003: Flush Acknowledgement
-WHEN the pod sends a flush signal, THE system SHALL ensure all buffered data has been persisted and send an acknowledgement back.
+THE system SHALL persist each received chunk before reading the next one; the stream carries no flush or acknowledgement signals (decision D18/D28).
 
 ### REQ-S3.4-004: Orderly Close
 WHEN the pod signals stream end, THE system SHALL finalize the stored data and close the connection gracefully.

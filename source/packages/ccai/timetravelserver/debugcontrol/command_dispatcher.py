@@ -14,25 +14,54 @@ class CommandTimeoutError(Exception):
 
 
 class CommandDispatcher:
-    def __init__(self, credential_token: str, timeout_seconds: float = 10.0):
+    """
+        Sends one remote control command to a pod (pod spec F5.1): a JSON line
+        ``{"command", "params", "token"}`` answered by ``{"status": "ok", "data": {...}}`` or
+        ``{"status": "error", "message": "..."}``.
+    """
+
+    def __init__(self, credential_token: Optional[str] = None, timeout_seconds: float = 10.0):
+        """
+            :param credential_token: The token sent to a process that has no control credential of
+                                     its own (processes registered before per-process control
+                                     credentials existed).  Processes registered with an
+                                     ``instance_credential`` are always sent that credential.
+            :param timeout_seconds: The connect and read timeout of one command.
+        """
         self.credential_token = credential_token
         self.timeout_seconds = timeout_seconds
 
-    def dispatch(self, remote_address: str, command: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Send a command and return the response dict."""
+    def dispatch(self, remote_address: str, command: str, params: Optional[Dict[str, Any]] = None,
+                 *, token: Optional[str] = None) -> Dict[str, Any]:
+        """
+            Send a command and return the ``data`` object of an ``ok`` response.
+
+            :param remote_address: The pod's remote control address, ``host:port``.
+            :param command: The command name.
+            :param params: The command parameters.
+            :param token: The credential to present; defaults to the dispatcher's credential_token.
+
+            :returns: The response's ``data`` dict.
+        """
         if params is None:
             params = {}
 
+        if token is None:
+            token = self.credential_token
+
         try:
-            host, port_str = remote_address.split(":")
+            host, port_str = remote_address.rsplit(":", 1)
             port = int(port_str)
         except ValueError:
             raise ValueError(f"Invalid remote address format: {remote_address}. Expected 'host:port'.")
 
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+
         request = {
             "command": command,
             "params": params,
-            "token": self.credential_token,
+            "token": token,
         }
 
         request_json = json.dumps(request) + "\n"
@@ -56,13 +85,19 @@ class CommandDispatcher:
                     except json.JSONDecodeError as e:
                         raise CommandError(f"Invalid JSON response: {e}")
 
+                    if not isinstance(response, dict):
+                        raise CommandError(f"Unexpected response: {response!r}")
+
                     if response.get("status") == "error":
                         raise CommandError(response.get("message", "Unknown remote error"))
 
                     if response.get("status") != "ok":
                         raise CommandError(f"Unexpected response status: {response.get('status')}")
 
-                    return response.get("data", {})
+                    data = response.get("data", {})
+                    if data is None:
+                        data = {}
+                    return data
 
         except socket.timeout:
             raise CommandTimeoutError(f"Command '{command}' to {remote_address} timed out.")

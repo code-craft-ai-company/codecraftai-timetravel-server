@@ -1,6 +1,6 @@
 import datetime
 import uuid
-from typing import Tuple
+from typing import Optional, Tuple
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import NoResultFound
 
@@ -25,11 +25,18 @@ class RegistrationService:
         pid: int,
         application_name: str,
         pod_version: str,
-        remote_control_address: str
+        remote_control_address: str,
+        *,
+        instance_credential: Optional[str] = None
     ) -> Tuple[str, str]:
         """
         Registers a new process or updates an existing one.
         Returns a tuple of (process_id, status).
+
+        :param instance_credential: The credential the pod's remote control server expects
+                                    (server spec S1.1 / pod registration).  It is stored as the
+                                    process's control credential and sent on every remote
+                                    control command to this process.
         """
         cred = self._credential_store.validate(credential_token)
         if cred is None:
@@ -40,7 +47,13 @@ class RegistrationService:
             process.application_name = application_name
             process.pod_version = pod_version
             process.remote_control_address = remote_control_address
+            process.control_credential = instance_credential
             process.lifecycle_state = "registered"
+            # A re-registration starts a new life of the process record: the health checker
+            # measures from registered_at, so the old timestamps must not carry over.
+            process.registered_at = datetime.datetime.utcnow()
+            process.last_heartbeat_at = None
+            process.disconnected_at = None
         except NoResultFound:
             process = RegisteredProcess(
                 host=host,
@@ -48,6 +61,7 @@ class RegistrationService:
                 application_name=application_name,
                 pod_version=pod_version,
                 remote_control_address=remote_control_address,
+                control_credential=instance_credential,
                 lifecycle_state="registered"
             )
             self._session.add(process)

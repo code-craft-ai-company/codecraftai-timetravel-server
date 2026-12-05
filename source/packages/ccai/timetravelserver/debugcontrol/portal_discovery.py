@@ -30,13 +30,15 @@ class PortalDiscoveryService:
 
         response_data = self._command_dispatcher.dispatch(
             process.remote_control_address,
-            "list_portals"
+            "list_portals",
+            token=process.control_credential
         )
 
+        # Pod list_portals items: {name, active, expression, once, capture_id, session_id}.
         portals_data = response_data.get("portals", [])
         portal_infos = []
         for p in portals_data:
-            portal_infos.append(PortalInfo(name=p.get("name"), is_active=p.get("is_active", False)))
+            portal_infos.append(PortalInfo(name=p.get("name"), is_active=bool(p.get("active", False))))
 
         # Update local snapshots
         db_session = self._session_factory()

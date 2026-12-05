@@ -1,54 +1,79 @@
 """
     .. module:: ccai.tests.singlehost.timetravelserver.website.restapis.test_server_config_api
     :platform: Darwin, Linux, Unix, Windows
-    :synopsis: Tests for the server configuration REST API handlers.
+    :synopsis: The server configuration API (server spec S5.7) through webworks requests,
+               backed by ServerConfigStore.
 """
 
-from ccai.testshared.assertions import assert_raises
+from types import SimpleNamespace
 
-from ccai.timetravelwebsite.restapis.versions.v1.feature.server_config import (
-    MOCK_SERVER_CONFIGS,
-    RequireAdmin,
-    get_all_server_configs,
-    update_server_config,
-)
+import ccai.testbase as testbase
 
-class MockRequest:
-    def __init__(self, headers):
-        self.headers = headers
+from ccai.testshared.timetravelserver.site import ServiceSite, create_service_site
 
-def test_unauthenticated_request():
-    policy = RequireAdmin()
-    with assert_raises(ValueError, match="Unauthorized"):
-        policy.check_access(MockRequest({}))
+from ccai.timetravelserver.persistence.server_config_store import ServerConfigStore
 
-def test_non_admin_receives_403():
-    policy = RequireAdmin()
-    with assert_raises(ValueError, match="Forbidden"):
-        policy.check_access(MockRequest({"Authorization": "Bearer user-token"}))
+from ccai.timetravelwebsite.restapis.versions.v1.feature.server_config import ServerConfigAPI
 
-def test_get_all_configs():
-    MOCK_SERVER_CONFIGS.clear()
-    MOCK_SERVER_CONFIGS["test"] = {"value": 1, "type": "int", "description": "test", "is_default": True}
 
-    data = get_all_server_configs()
-    assert "test" in data
-    assert data["test"]["value"] == 1
+ADMIN = ("admin",)
 
-def test_put_updates_value():
-    MOCK_SERVER_CONFIGS.clear()
-    MOCK_SERVER_CONFIGS["retention"] = {"value": 30, "type": "int", "description": "test", "is_default": True}
 
-    update_server_config("retention", {"value": 60})
-    assert MOCK_SERVER_CONFIGS["retention"]["value"] == 60
-    assert MOCK_SERVER_CONFIGS["retention"]["is_default"] is False
+def test_blueprint_policy_denies_authenticated_non_admin():
+    # MYT-256: webworks enforces AccessPolicy.check(subject); the blueprint must require 'admin'.
+    viewer = SimpleNamespace(is_authenticated=True, roles={"viewer"}, scopes=set())
+    admin = SimpleNamespace(is_authenticated=True, roles={"admin"}, scopes=set())
 
-def test_put_rejects_invalid_type():
-    MOCK_SERVER_CONFIGS.clear()
-    MOCK_SERVER_CONFIGS["retention"] = {"value": 30, "type": "int", "description": "test", "is_default": True}
+    assert ServerConfigAPI.access_policy.check(viewer) is False
+    assert ServerConfigAPI.access_policy.check(admin) is True
 
-    with assert_raises(ValueError, match="Invalid type"):
-        update_server_config("retention", {"value": "60"})
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_unauthenticated_and_non_admin_requests_are_refused(site: ServiceSite):
+    assert site.request("GET", "/api/v1/config").status == 401
+    assert site.request("GET", "/api/v1/config", roles=("viewer",)).status == 403
+    assert site.request("PUT", "/api/v1/config/data_retention_days", body={"value": 7}, roles=("viewer",)).status == 403
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_get_all_configs_lists_every_key_with_defaults(site: ServiceSite):
+    response = site.request("GET", "/api/v1/config", roles=ADMIN)
+
+    assert response.status == 200
+    entries = {e["key"]: e for e in response.content["configuration"]}
+    assert entries["listen_address"]["value"] == "127.0.0.1"
+    assert entries["data_retention_days"] == {"key": "data_retention_days", "value": 30, "type": "int", "default": 30}
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_get_specific_config(site: ServiceSite):
+    response = site.request("GET", "/api/v1/config/heartbeat_timeout_seconds", roles=ADMIN)
+    assert response.status == 200
+    assert response.content["value"] == 30
+
+    assert site.request("GET", "/api/v1/config/missing_key", roles=ADMIN).status == 404
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_update_config_is_stored(site: ServiceSite):
+    response = site.request("PUT", "/api/v1/config/data_retention_days", body={"value": 7}, roles=ADMIN)
+
+    assert response.status == 200
+    assert response.content["value"] == 7
+    session = site.session_factory()
+    try:
+        assert ServerConfigStore(session).get("data_retention_days") == 7
+    finally:
+        session.close()
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_update_config_type_validation(site: ServiceSite):
+    assert site.request("PUT", "/api/v1/config/data_retention_days", body={"value": "7"}, roles=ADMIN).status == 400
+    assert site.request("PUT", "/api/v1/config/data_retention_days", body={"value": True}, roles=ADMIN).status == 400
+    assert site.request("PUT", "/api/v1/config/tls_enabled", body={"value": 1}, roles=ADMIN).status == 400
+    assert site.request("PUT", "/api/v1/config/tls_enabled", body={}, roles=ADMIN).status == 400
+    assert site.request("PUT", "/api/v1/config/missing_key", body={"value": 1}, roles=ADMIN).status == 404
 
 
 if __name__ == "__main__":

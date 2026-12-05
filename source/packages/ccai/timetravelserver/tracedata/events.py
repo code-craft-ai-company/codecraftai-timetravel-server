@@ -11,6 +11,7 @@ class EventType(str, Enum):
     PORTAL_EXIT = "portal_exit"
     GATEWAY_START = "gateway_start"
     GATEWAY_STOP = "gateway_stop"
+    EXCEPTION = "exception"
 
 @dataclass
 class TraceEvent:
@@ -45,6 +46,8 @@ class TraceEvent:
             return GatewayStartEvent(**data_copy)
         elif event_type == EventType.GATEWAY_STOP:
             return GatewayStopEvent(**data_copy)
+        elif event_type == EventType.EXCEPTION:
+            return ExceptionEvent(**data_copy)
         else:
             return TraceEvent(**data_copy)
 
@@ -77,6 +80,15 @@ class VariableSnapshotEvent(TraceEvent):
     file_name: str
     function_name: str
     line_number: int
+
+@dataclass
+class ExceptionEvent(TraceEvent):
+    file_name: str
+    function_name: str
+    line_number: int
+    exception_type: str
+    exception_value: str
+    traceback_str: str
 
 @dataclass
 class PortalEnterEvent(TraceEvent):

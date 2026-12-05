@@ -28,14 +28,21 @@ class TcpStreamReceiver:
         """Handle a single inbound connection."""
 ```
 
-### Connection Handling Flow
-1. Accept connection.
-2. Read handshake line (JSON: `{"token": "...", "process_id": "...", "session_id": "..."}`).
-3. Validate token via `CredentialStore`.
-4. If invalid → send error, close.
-5. If connection limit reached → send error, close.
-6. Delegate to `StreamSessionLifecycle` (S3.4) for ongoing reception.
+### Connection Handling Flow (pod F2.2, decision D18/D28)
+1. Accept connection (pending handshakes are capped separately from `max_connections`).
+2. With TLS enabled, complete the TLS handshake.
+3. Read one handshake line within the handshake timeout (5 s, at most 4096 bytes):
+   `{"token": "...", "process_id": "...", "session_id": "<capture id or null>"}`.
+4. Validate token via `CredentialStore`.
+5. Reply with one JSON line: `{"status": "ok"}`, or `{"status": "error", "message": "..."}` and close.
+6. Delegate to `StreamSessionLifecycle` (S3.4) with the handshake; from here the connection carries
+   only F1.3 records from the pod and the server never writes to it (no control frames).
 7. Route via `StreamRouter` (S3.6).
+
+### Bind policy (S7.5, decision D2)
+- `listen_address` defaults to `127.0.0.1`.
+- A non-loopback bind requires `tls_enabled` (with `tls_cert_path`/`tls_key_path`) or the explicit
+  opt-out `allow_insecure_remote_listen`; otherwise startup fails with `ConfigurationError`.
 
 ### Threading
 - Main listener thread using `socketserver.ThreadingTCPServer` or `asyncio`.

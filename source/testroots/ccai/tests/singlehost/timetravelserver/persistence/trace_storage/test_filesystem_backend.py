@@ -96,6 +96,58 @@ def test_list_expired(storage: FilesystemTraceStorage):
     testbase.assert_equal(len(expired), 1)
     testbase.assert_true(final_ref1 in expired)
 
+@testbase.attach.parameter(fsbackend_trace_storage, identifier='storage')
+def test_write_refuses_traversal_session_id(storage: FilesystemTraceStorage):
+    # MYT-289: a session id can not name a file outside the store.
+    escaped = storage.base_dir.parent / "escaped.trace.tmp"
+    try:
+        storage.write(b"x", "../escaped")
+        testbase.assert_true(False, "write() accepted a traversal session id")
+    except ValueError:
+        # Expected: the session id is refused before any path is built from it.
+        pass
+    testbase.assert_false(escaped.exists())
+
+@testbase.attach.parameter(fsbackend_trace_storage, identifier='storage')
+def test_references_outside_base_dir_are_refused(storage: FilesystemTraceStorage):
+    # MYT-289: read/append/finalize/delete only act on files inside the store.
+    outer = tempfile.mkdtemp()
+    try:
+        victim = os.path.join(outer, "victim.txt")
+        with open(victim, "wb") as f:
+            f.write(b"not a trace")
+
+        try:
+            storage.read(victim)
+            testbase.assert_true(False, "read() returned a file outside base_dir")
+        except FileNotFoundError:
+            # Expected: a reference outside the store is not a known trace.
+            pass
+        testbase.assert_false(storage.append(victim, b"more"))
+        testbase.assert_false(storage.delete(victim))
+        testbase.assert_false(storage.exists(victim))
+
+        relative_escape = os.path.join(str(storage.temp_dir), "..", "..", os.path.basename(outer), "victim.txt")
+        testbase.assert_false(storage.delete(relative_escape))
+
+        with open(victim, "rb") as f:
+            testbase.assert_equal(f.read(), b"not a trace")
+    finally:
+        shutil.rmtree(outer)
+
+@testbase.attach.parameter(fsbackend_trace_storage, identifier='storage')
+def test_list_expired_compares_in_utc(storage: FilesystemTraceStorage):
+    # MYT-289: callers pass datetime.utcnow() cutoffs; a fresh trace is never expired by one.
+    ref = storage.write(b"new", "session_utc")
+    storage.finalize(ref)
+
+    cutoff = datetime.datetime.utcnow() - datetime.timedelta(minutes=1)
+    testbase.assert_equal(storage.list_expired(cutoff), [])
+
+    aware_cutoff = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=1)
+    testbase.assert_equal(len(storage.list_expired(aware_cutoff)), 1)
+
+
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()

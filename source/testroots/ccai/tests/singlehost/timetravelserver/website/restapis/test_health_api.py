@@ -1,44 +1,52 @@
 """
     .. module:: ccai.tests.singlehost.timetravelserver.website.restapis.test_health_api
     :platform: Darwin, Linux, Unix, Windows
-    :synopsis: Tests for the server health REST API handler.
+    :synopsis: The server health API (server spec S5.8) through webworks requests.
 """
 
-from ccai.timetravelwebsite.restapis.versions.v1.feature.health import MOCK_HEALTH_STATUS, get_health
+import ccai.testbase as testbase
 
-# Since we don't have the full webworks app context set up yet in the tests
-# we test the handler directly to ensure the logic works.
+from ccai.testshared.timetravelserver.site import ServiceSite, create_service_site
 
-def test_health_endpoint_returns_correct_structure():
-    data = get_health()
-    assert 'status' in data
-    assert 'version' in data
-    assert 'uptime_seconds' in data
-    assert 'components' in data
-    assert 'database' in data['components']
-    assert 'stream_receiver' in data['components']
-    assert 'storage' in data['components']
 
-def test_healthy_status_when_all_components_are_up():
-    MOCK_HEALTH_STATUS['components']['database']['status'] = 'up'
-    MOCK_HEALTH_STATUS['components']['stream_receiver']['status'] = 'up'
-    MOCK_HEALTH_STATUS['components']['storage']['status'] = 'up'
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_health_endpoint_returns_correct_structure(site: ServiceSite):
+    data = site.request("GET", "/api/v1/health").content
 
-    data = get_health()
-    assert data['status'] == 'healthy'
+    for key in ("status", "uptime_seconds", "registered_process_count", "active_session_count", "components"):
+        assert key in data
+    assert set(data["components"]) == {"database", "storage_backend", "stream_receiver"}
 
-def test_degraded_status_when_a_component_has_issues():
-    MOCK_HEALTH_STATUS['components']['database']['status'] = 'degraded'
 
-    data = get_health()
-    assert data['status'] == 'degraded'
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_healthy_status_reports_counts(site: ServiceSite):
+    process_id = site.add_process(pid=1, lifecycle_state="active")
+    site.add_process(pid=2, lifecycle_state="disconnected")
+    site.add_trace_session(process_id, status="active")
 
-    MOCK_HEALTH_STATUS['components']['database']['status'] = 'up'
+    data = site.request("GET", "/api/v1/health").content
 
-def test_no_authentication_is_required():
-    # Calling directly, no auth required
-    data = get_health()
-    assert data['status'] in ('healthy', 'degraded')
+    assert data["status"] == "healthy"
+    assert data["components"]["database"] == "ok"
+    assert data["registered_process_count"] == 1
+    assert data["active_session_count"] == 1
+
+
+def test_degraded_status_when_a_component_is_missing():
+    from ccai.testshared.timetravelserver.site import ServiceSite as Site
+
+    site = Site(with_trace_storage=False)
+    try:
+        data = site.request("GET", "/api/v1/health").content
+        assert data["status"] == "degraded"
+        assert data["components"]["storage_backend"] == "not_configured"
+    finally:
+        site.close()
+
+
+@testbase.attach.parameter(create_service_site, identifier='site')
+def test_no_authentication_is_required(site: ServiceSite):
+    assert site.request("GET", "/api/v1/health").status == 200
 
 
 if __name__ == "__main__":
