@@ -17,5 +17,8 @@ Configuration precedence shall be: environment variables > configuration file > 
 ### REQ-S8.6-004: Startup Validation
 WHEN the server starts, THE system SHALL validate all configuration values and exit with a descriptive error if any value is invalid.
 
+### REQ-S8.6-005: Server Secrets
+Server secrets are read from the environment only, never from the configuration database. `TIMETRAVEL_CONTROL_CREDENTIAL_KEY` holds the Fernet key(s) that encrypt the stored control credentials (S1.1 REQ-009); WHEN it is not set and plaintext storage is not allowed explicitly (`allow_plaintext_control_credentials` / `TIMETRAVEL_ALLOW_PLAINTEXT_CONTROL_CREDENTIALS=true`), THE server SHALL fail at startup with `ConfigurationError` naming both.
+
 ## Acceptance Criteria
 - Configuration loads from file, environment, and defaults with correct precedence. Invalid configuration produces a clear error at startup.

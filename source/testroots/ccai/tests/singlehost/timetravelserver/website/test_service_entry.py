@@ -20,6 +20,8 @@ from ccai.webworks.endpoints.registry import EndpointRegistry
 
 from ccai.testshared.assertions import assert_raises
 
+from cryptography.fernet import Fernet
+
 from ccai.timetravelserver.persistence.engine import create_db_engine, create_session_factory, upgrade_database
 from ccai.timetravelserver.persistence.server_config_store import ServerConfigStore
 
@@ -93,7 +95,10 @@ def test_create_service_app_builds_the_webworks_application():
             "print(type(app).__name__, len(paths))\n"
         ).format(presence_dir)
 
-        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=presence_dir, env=dict(os.environ),
+        # MYT-288 (D78): the server needs a control credential key (or the explicit opt-out) to start.
+        child_env = dict(os.environ)
+        child_env["TIMETRAVEL_CONTROL_CREDENTIAL_KEY"] = Fernet.generate_key().decode("ascii")
+        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=presence_dir, env=child_env,
                                 capture_output=True, text=True, timeout=120)
 
         assert result.returncode == 0, result.stderr[-4000:]

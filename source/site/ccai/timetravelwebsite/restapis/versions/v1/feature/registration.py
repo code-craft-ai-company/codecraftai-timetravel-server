@@ -7,18 +7,29 @@
     The pod authenticates with its service credential in the request body
     (``credential_token``), not an Authorization header, so these routes carry no webworks
     access policy; every handler validates the credential through the CredentialStore.
+
+    MYT-288 / decision D78: a process belongs to the credential that registered it; another
+    valid credential that re-registers its host and pid, or heartbeats or unregisters its
+    process id, is answered 403 Forbidden (authenticated, not authorized for that process: the
+    status the webworks access policies give an authenticated subject they refuse; 409 is kept
+    for resource-state conflicts).  A ``remote_control_address`` whose host is not the
+    connection's peer address is answered 403 as well, unless the server setting
+    ``allow_remote_control_address_mismatch`` is set (pods behind NAT or a proxy).
 """
 
 from typing import Any, Dict, Optional
 
 from ccai.webworks.endpoints.restblueprint import RestBlueprint
-from ccai.webworks.routing.exceptions import BadRequest, NotFound, Unauthorized
+from ccai.webworks.authentication.errors import get_client_key
+from ccai.webworks.routing.exceptions import BadRequest, Forbidden, NotFound, Unauthorized
 from ccai.webworks.routing.request import Request
 from ccai.webworks.routing.response import JSONResponse
 
 from ccai.timetravelserver.persistence.credential_store import CredentialStore
 from ccai.timetravelserver.registration.heartbeat import HeartbeatService
-from ccai.timetravelserver.registration.service import ProcessNotFoundError, RegistrationService, UnauthorizedError
+from ccai.timetravelserver.registration.service import ProcessNotFoundError, ProcessOwnershipError
+from ccai.timetravelserver.registration.service import RegistrationService, RemoteControlAddressRefusedError
+from ccai.timetravelserver.registration.service import UnauthorizedError
 
 from ccai.timetravelwebsite.services import get_session_factory
 
@@ -81,7 +92,9 @@ def register_process(request: Request) -> JSONResponse:
         Body: ``{credential_token, host, pid, application_name, pod_version,
         remote_control_address, instance_credential}``; ``instance_credential`` (sent by pod
         1.4.0 and later) is the credential the server presents to the pod's remote control
-        server.  Answers ``201 {"process_id", "status": "registered"}``.
+        server.  Answers ``201 {"process_id", "status": "registered"}``; 403 when another
+        credential registered the host and pid, or when the ``remote_control_address`` host is not
+        the connection's peer address (an IP literal; host names are not resolved).
     """
     body = _read_body(request)
 
@@ -102,10 +115,14 @@ def register_process(request: Request) -> JSONResponse:
         try:
             process_id, status = service.register(
                 credential_token, host, pid, application_name, pod_version, remote_control_address,
-                instance_credential=instance_credential
+                instance_credential=instance_credential,
+                # The transport peer, never a forwarded header (the client controls those).
+                peer_address=get_client_key(request)
             )
         except UnauthorizedError as xcpt:
             raise Unauthorized(str(xcpt)) from xcpt
+        except (ProcessOwnershipError, RemoteControlAddressRefusedError) as xcpt:
+            raise Forbidden(str(xcpt)) from xcpt
     finally:
         session.close()
 
@@ -117,7 +134,8 @@ def register_process(request: Request) -> JSONResponse:
 def unregister_process(request: Request) -> JSONResponse:
     """
         Unregister a pod process (server spec S1.2).  Body ``{process_id, credential_token}``;
-        answers ``200 {"process_id", "status": "disconnected"}``.
+        answers ``200 {"process_id", "status": "disconnected"}``; 403 when another credential
+        registered the process.
     """
     body = _read_body(request)
     process_id = _text_field(body, "process_id")
@@ -132,6 +150,8 @@ def unregister_process(request: Request) -> JSONResponse:
             raise Unauthorized(str(xcpt)) from xcpt
         except ProcessNotFoundError as xcpt:
             raise NotFound(str(xcpt)) from xcpt
+        except ProcessOwnershipError as xcpt:
+            raise Forbidden(str(xcpt)) from xcpt
     finally:
         session.close()
 
@@ -143,7 +163,7 @@ def unregister_process(request: Request) -> JSONResponse:
 def heartbeat_process(request: Request) -> JSONResponse:
     """
         Receive a pod heartbeat (server spec S1.3).  Body ``{process_id, credential_token}``;
-        answers ``200 {"status": "ok"}``.
+        answers ``200 {"status": "ok"}``; 403 when another credential registered the process.
     """
     body = _read_body(request)
     process_id = _text_field(body, "process_id")
@@ -158,6 +178,8 @@ def heartbeat_process(request: Request) -> JSONResponse:
             raise Unauthorized(str(xcpt)) from xcpt
         except ProcessNotFoundError as xcpt:
             raise NotFound(str(xcpt)) from xcpt
+        except ProcessOwnershipError as xcpt:
+            raise Forbidden(str(xcpt)) from xcpt
     finally:
         session.close()
 

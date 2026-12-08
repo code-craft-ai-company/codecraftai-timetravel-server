@@ -16,3 +16,8 @@
 - [x] Test duplicate host+pid updates existing record
 - [x] Test response contains process_id and status
 - [x] Test registered process is queryable from the database
+- [x] Test same-credential duplicate host+pid updates the record; another credential is refused (REQ-005, D78)
+- [x] Test heartbeat/unregister by another credential are refused; pre-1.5.0 rows are claimed by the first credential
+- [x] Test credential rotation transfers process ownership
+- [x] Test remote_control_address peer check, loopback, IP-literal rule and the opt-out
+- [x] Test control credential is stored encrypted, legacy rows are encrypted at startup, key rotation, startup refusal without key/opt-out

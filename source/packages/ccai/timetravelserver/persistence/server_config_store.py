@@ -20,6 +20,16 @@ CONFIG_SCHEMA = {
     "tls_cert_path": {"type": str, "default": ""},
     "tls_key_path": {"type": str, "default": ""},
     "allow_insecure_remote_listen": {"type": bool, "default": False},
+    # Secure by default (decision D2/D78): a pod's remote_control_address must name the address
+    # its registration came from (``registration.service.check_remote_control_address``).
+    # Servers that see pods through NAT or a proxy opt out explicitly.
+    "allow_remote_control_address_mismatch": {"type": bool, "default": False},
+    # Secure by default (decision D2/D78): stored control credentials are encrypted with the
+    # server secret TIMETRAVEL_CONTROL_CREDENTIAL_KEY and the server does not start without it,
+    # unless plaintext storage is allowed explicitly (read at startup; the environment variable
+    # TIMETRAVEL_ALLOW_PLAINTEXT_CONTROL_CREDENTIALS overrides it).  See
+    # ``persistence.control_credential_protection``.
+    "allow_plaintext_control_credentials": {"type": bool, "default": False},
     "data_retention_days": {"type": int, "default": 30},
     "max_concurrent_connections": {"type": int, "default": 100},
     "default_trace_granularity": {"type": str, "default": "function"},
