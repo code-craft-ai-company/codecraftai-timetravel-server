@@ -19,6 +19,13 @@
     ``tls_cert_path``/``tls_key_path``) or the explicit opt-out ``allow_insecure_remote_listen``;
     otherwise :func:`serve_service` raises ConfigurationError before anything is bound.
 
+    Control credentials (MYT-288, decisions D78/D2): the per-process remote control credentials
+    are stored encrypted with the server secret ``TIMETRAVEL_CONTROL_CREDENTIAL_KEY``.  Without it
+    :func:`create_service_app` raises ConfigurationError at startup, unless plaintext storage is
+    allowed explicitly (server setting ``allow_plaintext_control_credentials`` or
+    ``TIMETRAVEL_ALLOW_PLAINTEXT_CONTROL_CREDENTIALS=true``).  At startup the plaintext
+    credentials stored by earlier releases are encrypted.
+
     Environment:
 
     * ``TIMETRAVEL_PRESENCE_DIR`` -- the service's presence directory (default ``~/timetravelserver``).
@@ -26,12 +33,17 @@
       ``time_travel_server.db`` in the presence directory).
     * ``TIMETRAVEL_TRACE_DIR`` -- where trace data is stored (default: ``traces`` in the presence
       directory).
+    * ``TIMETRAVEL_CONTROL_CREDENTIAL_KEY`` -- the Fernet key(s), comma separated with the
+      encrypting key first, that encrypt the stored control credentials (required unless the
+      plaintext opt-out is set).
+    * ``TIMETRAVEL_ALLOW_PLAINTEXT_CONTROL_CREDENTIALS`` -- ``true`` to store control credentials
+      in plaintext without a key (overrides the server setting ``allow_plaintext_control_credentials``).
 """
 
 import os
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence, Tuple
 
 APPLICATION_NAME = "timetravelserver"
 
@@ -133,8 +145,44 @@ def check_api_listen_settings(settings: ListenSettings) -> None:
     return
 
 
+def read_control_credential_settings(session_factory: Callable[[], Any], *, key: Optional[str] = None,
+                                     allow_plaintext: Optional[bool] = None) -> Tuple[Optional[str], bool]:
+    """
+        The control credential key and the plaintext opt-out: each from its argument, else from
+        the environment (``TIMETRAVEL_CONTROL_CREDENTIAL_KEY``,
+        ``TIMETRAVEL_ALLOW_PLAINTEXT_CONTROL_CREDENTIALS``), and the opt-out else from the server
+        setting ``allow_plaintext_control_credentials``.
+
+        :returns: ``(key, allow_plaintext)``; the key is ``None`` when it is not configured.
+
+        :raises ConfigurationError: When the opt-out variable is not a boolean.
+    """
+    from ccai.timetravelserver.persistence.control_credential_protection import ALLOW_PLAINTEXT_SETTING
+    from ccai.timetravelserver.persistence.control_credential_protection import ALLOW_PLAINTEXT_VARIABLE
+    from ccai.timetravelserver.persistence.control_credential_protection import CONTROL_CREDENTIAL_KEY_VARIABLE
+    from ccai.timetravelserver.persistence.control_credential_protection import parse_bool_setting
+    from ccai.timetravelserver.persistence.server_config_store import ServerConfigStore
+
+    if key is None:
+        key = os.environ.get(CONTROL_CREDENTIAL_KEY_VARIABLE) or None
+
+    if allow_plaintext is None:
+        allow_plaintext = parse_bool_setting(os.environ.get(ALLOW_PLAINTEXT_VARIABLE))
+    if allow_plaintext is None:
+        session = session_factory()
+        try:
+            allow_plaintext = ServerConfigStore(session).get(ALLOW_PLAINTEXT_SETTING)
+        finally:
+            session.close()
+
+    rtnval = (key, allow_plaintext)
+    return rtnval
+
+
 def create_service_app(*, presence_dir: Optional[str] = None, database_url: Optional[str] = None,
-                       authenticators: Sequence[Any] = (), start_health_checker: bool = True) -> Any:
+                       authenticators: Sequence[Any] = (), start_health_checker: bool = True,
+                       control_credential_key: Optional[str] = None,
+                       allow_plaintext_control_credentials: Optional[bool] = None) -> Any:
     """
         Build the time travel service and return its ASGI application.
 
@@ -144,12 +192,23 @@ def create_service_app(*, presence_dir: Optional[str] = None, database_url: Opti
                                principals' roles are checked against the endpoint policies.
         :param start_health_checker: Start the background check that marks processes whose
                                      heartbeats stopped as stale/unreachable.
+        :param control_credential_key: The key(s) that encrypt the stored control credentials;
+                                       defaults to ``TIMETRAVEL_CONTROL_CREDENTIAL_KEY``.
+        :param allow_plaintext_control_credentials: The explicit opt-out that stores control
+                                                    credentials in plaintext without a key;
+                                                    defaults to the environment, then the server
+                                                    setting.
 
         :returns: The ASGI application.
+
+        :raises ConfigurationError: When neither a control credential key nor the plaintext
+                                    opt-out is configured, or the key can not read the stored
+                                    credentials.
     """
     from ccai.webworks.webapplication import establish_webapp_persona
 
     from ccai.timetravelserver.debugcontrol.command_dispatcher import CommandDispatcher
+    from ccai.timetravelserver.persistence.control_credential_protection import establish_control_credential_protection
     from ccai.timetravelserver.persistence.engine import create_db_engine
     from ccai.timetravelserver.persistence.engine import create_session_factory
     from ccai.timetravelserver.persistence.engine import upgrade_database
@@ -168,6 +227,14 @@ def create_service_app(*, presence_dir: Optional[str] = None, database_url: Opti
 
     upgrade_database(database_url)
 
+    engine = create_db_engine(database_url)
+    session_factory = create_session_factory(engine)
+
+    # Before anything is served: no key and no explicit opt-out ends the startup here.
+    key, allow_plaintext = read_control_credential_settings(
+        session_factory, key=control_credential_key, allow_plaintext=allow_plaintext_control_credentials)
+    establish_control_credential_protection(session_factory, key=key, allow_plaintext=allow_plaintext)
+
     webapp = establish_webapp_persona(
         name=APPLICATION_NAME,
         logger_name=APPLICATION_NAME,
@@ -175,8 +242,6 @@ def create_service_app(*, presence_dir: Optional[str] = None, database_url: Opti
         presence_dir=presence_dir,
     )
 
-    engine = create_db_engine(database_url)
-    session_factory = create_session_factory(engine)
     configure_site_services(
         session_factory=session_factory,
         command_dispatcher=CommandDispatcher(),
@@ -200,13 +265,17 @@ def create_service_app(*, presence_dir: Optional[str] = None, database_url: Opti
 
 def serve_service(*, presence_dir: Optional[str] = None, database_url: Optional[str] = None,
                   host: Optional[str] = None, port: Optional[int] = None,
-                  authenticators: Sequence[Any] = (), server_factory: Optional[Callable[..., Any]] = None) -> int:
+                  authenticators: Sequence[Any] = (), server_factory: Optional[Callable[..., Any]] = None,
+                  control_credential_key: Optional[str] = None,
+                  allow_plaintext_control_credentials: Optional[bool] = None) -> int:
     """
         Serve the service with the webworks production server (one worker).
 
         The listener settings are checked before the application is built or anything is
         bound: a non-loopback address without TLS raises ConfigurationError unless
-        ``allow_insecure_remote_listen`` is set.
+        ``allow_insecure_remote_listen`` is set.  The control credential key (or the plaintext
+        opt-out) is checked when the application is built (:func:`create_service_app`); without
+        either the application does not load and the server stops.
 
         :param presence_dir: The presence directory; defaults to :func:`get_presence_dir`.
         :param database_url: The database URL; defaults to :func:`get_database_url`.
@@ -215,6 +284,8 @@ def serve_service(*, presence_dir: Optional[str] = None, database_url: Optional[
         :param authenticators: webworks authenticators for API users.
         :param server_factory: Builds the server from ``app_factory`` and ``config``; defaults
                                to ``ProductionServer``.
+        :param control_credential_key: Passed to :func:`create_service_app`.
+        :param allow_plaintext_control_credentials: Passed to :func:`create_service_app`.
 
         :returns: The server's exit code.
     """
@@ -252,7 +323,8 @@ def serve_service(*, presence_dir: Optional[str] = None, database_url: Optional[
 
     def app_factory():
         rtnval = create_service_app(presence_dir=presence_dir, database_url=database_url,
-                                    authenticators=authenticators)
+                                    authenticators=authenticators, control_credential_key=control_credential_key,
+                                    allow_plaintext_control_credentials=allow_plaintext_control_credentials)
         return rtnval
 
     server = server_factory(app_factory=app_factory, config=config)

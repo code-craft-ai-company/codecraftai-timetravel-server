@@ -83,7 +83,7 @@ class ServiceSite:
         return
 
     def request(self, method: str, path: str, *, body: Any = None, roles: Optional[Iterable[str]] = None,
-                query: Optional[Dict[str, Any]] = None) -> SiteResponse:
+                query: Optional[Dict[str, Any]] = None, client: Optional[Tuple[str, int]] = None) -> SiteResponse:
         """
             Dispatch a request.
 
@@ -92,6 +92,8 @@ class ServiceSite:
             :param body: A JSON-able body, or raw bytes.
             :param roles: The roles of the authenticated subject; None for an anonymous request.
             :param query: Query parameters.
+            :param client: The transport peer ``(address, port)`` the server reports (the ASGI
+                           ``client`` entry); None for a request without one.
         """
         if body is None:
             raw = b""
@@ -101,6 +103,8 @@ class ServiceSite:
             raw = json.dumps(body).encode("utf-8")
 
         scope: Dict[str, Any] = {}
+        if client is not None:
+            scope["client"] = [client[0], client[1]]
         if roles is not None:
             principal = Principal(identifier="user-1", roles=set(roles))
             scope["auth"] = AuthenticationContext(principal=principal, scheme="Bearer")

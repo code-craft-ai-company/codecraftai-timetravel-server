@@ -14,7 +14,9 @@ As an administrator, I want to update configuration parameters at runtime so tha
 ## Requirements (EARS Notation)
 
 ### REQ-S0.3-001: Configuration Keys
-The system shall support the following configuration keys: `listen_address`, `listen_port`, `tls_enabled`, `tls_cert_path`, `tls_key_path`, `max_concurrent_connections`, `data_retention_days`, `trace_storage_backend`, `trace_storage_path`, `heartbeat_timeout_seconds`, `stream_receiver_port`, `unix_socket_path`.
+The system shall support the following configuration keys: `listen_address`, `listen_port`, `tls_enabled`, `tls_cert_path`, `tls_key_path`, `max_concurrent_connections`, `data_retention_days`, `trace_storage_backend`, `trace_storage_path`, `heartbeat_timeout_seconds`, `stream_receiver_port`, `unix_socket_path`, and the explicit secure-default opt-outs (decision D2) `allow_insecure_remote_listen`, `allow_remote_control_address_mismatch` and `allow_plaintext_control_credentials` (all `false` by default; see S1.1 REQ-008/REQ-009).
+
+Secrets are not configuration keys: the control credential encryption key is the server secret `TIMETRAVEL_CONTROL_CREDENTIAL_KEY` (environment), so it is never stored in the database it protects nor shown by the configuration API (S5.7).
 
 ### REQ-S0.3-002: Default Values
 The system shall provide sensible default values for all configuration keys so that the server can start without any explicit configuration.

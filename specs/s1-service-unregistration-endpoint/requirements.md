@@ -25,8 +25,12 @@ WHEN a process is unregistered, THE system SHALL create a final `PortalSnapshot`
 ### REQ-S1.2-005: Unknown Process
 IF the `process_id` does not exist, THEN THE system SHALL return HTTP 404 Not Found.
 
+### REQ-S1.2-006: Process Ownership
+IF the process was registered by a different credential than the request's, THEN THE system SHALL refuse the unregistration with HTTP 403 Forbidden and leave the process unchanged (S1.1 REQ-007, decision D78). A process without an owner (written before 1.5.0) is claimed by the requesting credential.
+
 ## Acceptance Criteria
 - A registered process can unregister and its state changes to `disconnected`.
 - Portal state is archived as a snapshot before disconnection.
 - Invalid credentials return 401.
 - Unknown process_id returns 404.
+- Unregistration by a credential other than the registering one returns 403.

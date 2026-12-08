@@ -10,6 +10,7 @@ from ccai.timetravelserver.persistence.credential_store import CredentialStore
 from ccai.timetravelserver.persistence.models import RegisteredProcess
 from ccai.timetravelserver.persistence.server_config_store import CONFIG_SCHEMA, ServerConfigStore
 from ccai.timetravelserver.registration.service import UnauthorizedError, ProcessNotFoundError
+from ccai.timetravelserver.registration.service import claim_or_refuse_process
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,13 @@ class HeartbeatService:
     def receive(self, credential_token: str, process_id: str) -> None:
         """
         Receives a heartbeat, validates credentials, and updates the process state and timestamp.
+
+        Only the credential that registered the process may send its heartbeats; a process
+        written before 1.5.0 is claimed by the first credential that does (MYT-288, decision D78).
+
+        :raises UnauthorizedError: For an invalid, revoked or expired credential.
+        :raises ProcessNotFoundError: For an unknown process id.
+        :raises ProcessOwnershipError: When another credential registered the process.
         """
         cred = self._credential_store.validate(credential_token)
         if cred is None:
@@ -31,6 +39,8 @@ class HeartbeatService:
             process = self._session.query(RegisteredProcess).filter_by(id=process_uuid).one()
         except (ValueError, NoResultFound):
             raise ProcessNotFoundError("Process not found")
+
+        claim_or_refuse_process(process, cred)
 
         process.last_heartbeat_at = datetime.datetime.utcnow()
         process.lifecycle_state = "active"

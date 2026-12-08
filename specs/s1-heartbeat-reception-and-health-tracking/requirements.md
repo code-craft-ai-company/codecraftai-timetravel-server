@@ -25,8 +25,12 @@ WHILE a process has `lifecycle_state` of `stale`, IF no heartbeat is received wi
 ### REQ-S1.3-005: Background Health Check
 The system shall run a periodic background task that scans all active/stale processes and applies stale/unreachable transitions.
 
+### REQ-S1.3-006: Process Ownership
+IF a heartbeat's credential is not the credential that registered the process, THEN THE system SHALL refuse it with HTTP 403 Forbidden without updating the process (S1.1 REQ-007, decision D78). A process without an owner (written before 1.5.0) is claimed by the first credential that heartbeats it.
+
 ## Acceptance Criteria
 - Heartbeat updates `last_heartbeat_at` and state to `active`.
 - Process transitions to `stale` after one timeout period without heartbeat.
 - Process transitions to `unreachable` after two timeout periods without heartbeat.
 - Background health check runs at a configurable interval.
+- A heartbeat from a credential other than the registering one returns 403.

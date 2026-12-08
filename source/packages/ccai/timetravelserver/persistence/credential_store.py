@@ -5,7 +5,7 @@ from typing import Optional, List, Tuple
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import NoResultFound
 
-from ccai.timetravelserver.persistence.models import Credential
+from ccai.timetravelserver.persistence.models import Credential, RegisteredProcess
 
 class CredentialStore:
     def __init__(self, session: Session):
@@ -67,6 +67,8 @@ class CredentialStore:
 
             Only a live credential can be rotated: a revoked or expired credential returns None, so
             rotation can never turn a dead credential back into a working token.
+
+            The processes registered with the old credential are owned by the new one afterwards.
         """
         import uuid
         try:
@@ -83,7 +85,15 @@ class CredentialStore:
 
         label = old_cred.label
         self.revoke(credential_id)
-        return self.create(label, expires_in_days)
+        rtnval = self.create(label, expires_in_days)
+
+        # The processes the old credential registered belong to its replacement, so the pods keep
+        # heartbeating (and may re-register) with the rotated token (MYT-288, decision D78).
+        new_cred = rtnval[0]
+        self._session.query(RegisteredProcess).filter_by(owner_credential_id=old_cred.id).update(
+            {"owner_credential_id": new_cred.id}, synchronize_session=False)
+        self._session.commit()
+        return rtnval
 
     def list_credentials(self) -> List[dict]:
         """Lists metadata of all credentials, hiding token hashes."""

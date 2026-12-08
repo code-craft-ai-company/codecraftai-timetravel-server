@@ -25,7 +25,10 @@ class CommandDispatcher:
             :param credential_token: The token sent to a process that has no control credential of
                                      its own (processes registered before per-process control
                                      credentials existed).  Processes registered with an
-                                     ``instance_credential`` are always sent that credential.
+                                     ``instance_credential`` are always sent that credential:
+                                     callers pass ``token=process.control_credential``, which
+                                     decrypts the stored (encrypted) credential.  The token is
+                                     never logged or put in an error message.
             :param timeout_seconds: The connect and read timeout of one command.
         """
         self.credential_token = credential_token

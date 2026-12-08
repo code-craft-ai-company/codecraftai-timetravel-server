@@ -20,7 +20,7 @@ The system shall provide a `users` table with columns for `id` (UUID primary key
 The system shall provide a `credentials` table with columns for `id` (UUID primary key), `token_hash` (unique, non-null), `label` (non-null), `created_at`, `last_used_at`, `revoked_at`, and `expires_at`.
 
 ### REQ-S0.1-003: Registered Process Table
-The system shall provide a `registered_processes` table with columns for `id` (UUID primary key), `host` (non-null), `pid` (integer, non-null), `application_name`, `pod_version`, `remote_control_address`, `lifecycle_state` (non-null, default `registered`), `registered_at`, `last_heartbeat_at`, and `disconnected_at`.
+The system shall provide a `registered_processes` table with columns for `id` (UUID primary key), `host` (non-null), `pid` (integer, non-null), `application_name`, `pod_version`, `remote_control_address`, `control_credential` (the per-process remote control credential, encrypted at rest as `enc:v1:<fernet token>`, up to 1024 characters; exposed decrypted through the ORM attribute `control_credential`, S1.1 REQ-009), `owner_credential_id` (UUID of the credential that registered the process, nullable for rows written before 1.5.0, indexed; S1.1 REQ-007), `lifecycle_state` (non-null, default `registered`), `registered_at`, `last_heartbeat_at`, and `disconnected_at`.
 
 ### REQ-S0.1-004: Portal Snapshot Table
 The system shall provide a `portal_snapshots` table with columns for `id` (UUID primary key), `process_id` (foreign key to `registered_processes`), `portal_name` (non-null), `is_active` (boolean, non-null), and `snapshot_at`.

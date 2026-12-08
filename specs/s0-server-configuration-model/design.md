@@ -27,8 +27,18 @@ CONFIG_SCHEMA = {
     "heartbeat_timeout_seconds": {"type": int,   "default": 60},
     "stream_receiver_port":      {"type": int,   "default": 9000},
     "unix_socket_path":          {"type": str,   "default": "/tmp/timetravel.sock"},
+    # Explicit opt-outs of secure defaults (decision D2):
+    "allow_insecure_remote_listen":          {"type": bool, "default": False},
+    # S1.1 REQ-008: accept a remote_control_address that is not the registering peer (NAT/proxy).
+    "allow_remote_control_address_mismatch": {"type": bool, "default": False},
+    # S1.1 REQ-009: store control credentials in plaintext when TIMETRAVEL_CONTROL_CREDENTIAL_KEY
+    # is not configured (read at startup; TIMETRAVEL_ALLOW_PLAINTEXT_CONTROL_CREDENTIALS overrides).
+    "allow_plaintext_control_credentials":   {"type": bool, "default": False},
 }
 ```
+
+The schema above is the original design; `persistence/server_config_store.py` `CONFIG_SCHEMA` is
+authoritative for the shipped keys and defaults.
 
 ### Class: ServerConfigStore
 

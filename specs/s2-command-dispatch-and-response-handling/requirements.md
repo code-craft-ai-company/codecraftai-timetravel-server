@@ -29,7 +29,7 @@ IF a response is not received within a configurable timeout, THEN THE system SHA
 WHEN the pod returns an error response, THE system SHALL raise an exception containing the error message from the pod.
 
 ### REQ-S2.5-007: Authentication
-WHEN connecting to a pod, THE system SHALL include the credential token in the initial handshake message.
+WHEN connecting to a pod, THE system SHALL include the credential token in the initial handshake message. The token is the target process's own control credential (its registered `instance_credential`), decrypted from its encrypted stored form only to be sent (S1.1 REQ-009); the dispatcher's shared token is a fallback for processes registered without one. The token SHALL never be logged or included in an error message.
 
 ## Acceptance Criteria
 - Commands are sent and responses received via JSON-lines protocol.

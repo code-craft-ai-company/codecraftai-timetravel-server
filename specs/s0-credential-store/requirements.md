@@ -23,7 +23,7 @@ WHEN the server receives a token from a pod instance, THE system SHALL hash the 
 WHEN an administrator revokes a credential, THE system SHALL set the `revoked_at` timestamp and THE system SHALL reject any subsequent validation attempts using that credential.
 
 ### REQ-S0.2-004: Credential Rotation
-WHEN an administrator rotates a credential, THE system SHALL revoke the old credential and create a new credential, returning the new plaintext token exactly once.
+WHEN an administrator rotates a credential, THE system SHALL revoke the old credential and create a new credential, returning the new plaintext token exactly once. The processes registered with the old credential SHALL be owned by the new credential afterwards (S1.1 REQ-007, decision D78).
 
 ### REQ-S0.2-005: Expired Credential Rejection
 WHEN a credential has an `expires_at` timestamp in the past, THE system SHALL reject validation attempts using that credential.
